@@ -1,8 +1,8 @@
 {
   "packageName": "app.somosfami",
-  "latestVersionCode": 29,
-  "latestVersionName": "3.13.0",
-  "latestApkUrl": "https://github.com/Julcer26/fami-app/releases/download/v3.13.0/Fami_v3.13.0.apk",
-  "apkSha256": "1FC0A6B7E187F9A7B75DBBE8F6B161CF89697943D74A79DDD2DEDFD209FE4C82",
-  "changelog": "v3.13.0 (Build 29): Nueva mascota Fami 2D estilo sticker troquelado, analítica anónima de funciones para mejorar la app (0 anuncios, 0 PII), actualización legal y landing page con planes Fami Gratis / Pro."
+  "latestVersionCode": 30,
+  "latestVersionName": "4.0.0",
+  "latestApkUrl": "https://github.com/Julcer26/fami-app/releases/download/v4.0.0/Fami_v4.0.0.apk",
+  "apkSha256": "42C32F78EAE0BA0CA2CA0D9A2B1BB044FED35D669719A6302EED12FBC1C2092D",
+  "changelog": "v4.0.0 (Build 30): Onboarding rápido en 2 pasos, acceso ágil con Credential Manager sin PIN obligatorio, identidad segura por UID, modo offline real multi-moneda + USDT, idiomas Español e Inglés completos y build preparado para Google Play Store."
 }
