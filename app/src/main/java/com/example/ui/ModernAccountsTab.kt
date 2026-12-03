@@ -155,11 +155,14 @@ fun ModernAccountsTab(
     var recDueDayInput by remember { mutableStateOf("5") }
     var recEmojiInput by remember { mutableStateOf("⚡") }
 
-    // Configuración Global (Tasa interna y Presupuesto Total)
-    val bcvRate = remember(settings, liveExchangeRate) {
-        settings.find { it.key == "bcv_rate" }?.value?.toDoubleOrNull()
+    // Configuración Global (Tasa multi-moneda offline-first y Presupuesto Total)
+    val rateKey = "rate_${CountryCurrencyConfig.normalizeCurrencyCode(localCurrency)}"
+    val bcvRate = remember(settings, liveExchangeRate, localCurrency) {
+        settings.find { it.key == rateKey }?.value?.toDoubleOrNull()?.takeIf { it > 0.0 }
+            ?: settings.find { it.key == "bcv_rate" }?.value?.toDoubleOrNull()?.takeIf { it > 0.0 }
             ?: liveExchangeRate.takeIf { it > 0.0 }
-            ?: 36.85
+            ?: com.example.api.BcvExchangeRateService.getBestAvailableRate(localCurrency)
+            ?: 0.0
     }
     val totalMonthlyBudgetUsd = remember(settings) {
         settings.find { it.key == "total_limit_usd" }?.value?.toDoubleOrNull() ?: 1800.0
@@ -240,7 +243,11 @@ fun ModernAccountsTab(
                 transactions = monthTransactions.filter { !it.isTransfer },
                 categories = categories,
                 monthName = monthLabel,
-                customUserKey = customKey
+                customUserKey = customKey,
+                appLanguage = appLanguage,
+                countryCode = countryCode,
+                primaryCurrency = localCurrency,
+                secondaryCurrency = secondaryCurrency
             )
             result.onSuccess { report ->
                 aiReport = report

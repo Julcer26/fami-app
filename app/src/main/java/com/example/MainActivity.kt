@@ -422,14 +422,16 @@ fun MainScreen(
     val context = LocalContext.current
     
     LaunchedEffect(Unit) {
-        val info = OtaUpdateManager.checkForUpdates(context)
-        if (info.isUpdateAvailable && info.downloadUrl.isNotEmpty()) {
-            updateUrl = info.downloadUrl
-            latestVersionCode = info.latestVersionCode
-            latestVersionName = info.latestVersionName
-            updateApkSha256 = info.expectedApkSha256
-            updateChangelog = info.changelog
-            showUpdateDialog = true
+        if (BuildConfig.ENABLE_OTA_UPDATES) {
+            val info = OtaUpdateManager.checkForUpdates(context)
+            if (info.isUpdateAvailable && info.downloadUrl.isNotEmpty()) {
+                updateUrl = info.downloadUrl
+                latestVersionCode = info.latestVersionCode
+                latestVersionName = info.latestVersionName
+                updateApkSha256 = info.expectedApkSha256
+                updateChangelog = info.changelog
+                showUpdateDialog = true
+            }
         }
     }
 
@@ -464,7 +466,16 @@ fun MainScreen(
                 if (bitmap != null) {
                     val availableCats = categories.map { it.categoryName }
                     val customKey = mainSettings.find { it.key == "gemini_api_key" }?.value
-                    val (parsedTx, errorStr, successMsg) = GeminiParser.parseReceiptImage(bitmap, currentUser, availableCats, customKey)
+                    val (parsedTx, errorStr, successMsg) = GeminiParser.parseReceiptImage(
+                        bitmap = bitmap,
+                        user = currentUser,
+                        availableCategories = availableCats,
+                        customUserKey = customKey,
+                        appLanguage = viewModel.appLanguage.value,
+                        countryCode = viewModel.countryCode.value,
+                        primaryCurrency = viewModel.primaryCurrency.value,
+                        secondaryCurrency = viewModel.secondaryCurrency.value
+                    )
                     if (parsedTx != null) {
                         val tx = parsedTx.transaction
                         scannedAmount = tx.originalAmount.toString()
@@ -477,6 +488,7 @@ fun MainScreen(
                         scannedBitmap = bitmap
                         showConfirmScanDialog = true
                         com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_TX_RECEIPT_SCAN)
+                        com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_RECEIPT_SCAN_SUCCESS)
                     } else if (errorStr != null) {
                         errorMessageScan = errorStr
                     }
@@ -500,7 +512,16 @@ fun MainScreen(
                 if (bitmap != null) {
                     val availableCats = categories.map { it.categoryName }
                     val customKey = mainSettings.find { it.key == "gemini_api_key" }?.value
-                    val (parsedTx, errorStr, successMsg) = GeminiParser.parseReceiptImage(bitmap, currentUser, availableCats, customKey)
+                    val (parsedTx, errorStr, successMsg) = GeminiParser.parseReceiptImage(
+                        bitmap = bitmap,
+                        user = currentUser,
+                        availableCategories = availableCats,
+                        customUserKey = customKey,
+                        appLanguage = viewModel.appLanguage.value,
+                        countryCode = viewModel.countryCode.value,
+                        primaryCurrency = viewModel.primaryCurrency.value,
+                        secondaryCurrency = viewModel.secondaryCurrency.value
+                    )
                     if (parsedTx != null) {
                         val tx = parsedTx.transaction
                         scannedAmount = tx.originalAmount.toString()
@@ -513,6 +534,7 @@ fun MainScreen(
                         scannedBitmap = bitmap
                         showConfirmScanDialog = true
                         com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_TX_RECEIPT_SCAN)
+                        com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_RECEIPT_SCAN_SUCCESS)
                     } else if (errorStr != null) {
                         errorMessageScan = errorStr
                     }
@@ -579,7 +601,13 @@ fun MainScreen(
     }
 
     LaunchedEffect(appLanguageState) {
-        java.util.Locale.setDefault(com.example.ui.FamiStrings.localeFor(appLanguageState))
+        val cleanLang = if (appLanguageState.trim().lowercase().startsWith("en")) "en" else "es"
+        java.util.Locale.setDefault(com.example.ui.FamiStrings.localeFor(cleanLang))
+        runCatching {
+            androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
+                androidx.core.os.LocaleListCompat.forLanguageTags(cleanLang)
+            )
+        }
     }
 
     LaunchedEffect(isAuthenticated) {
@@ -1462,11 +1490,15 @@ fun DashboardTab(
     // imagePickerLauncherDirect, cameraLauncherDirect, launchHighResCamera, permissionLauncher
     // are now hoisted to MainScreen and passed via onLaunchCamera / onLaunchGallery lambdas
     
-    // Read live rates & parameters
-    val bcvRateStr = settings.find { it.key == "bcv_rate" }?.value ?: ""
+    // Read live & offline-cached rates & parameters
+    val rateKey = "rate_${com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(primaryCurrencyState)}"
+    val bcvRateStr = settings.find { it.key == rateKey }?.value
+        ?: settings.find { it.key == "bcv_rate" }?.value
+        ?: ""
     val bcvRate = bcvRateStr.toDoubleOrNull()?.takeIf { it > 0.0 }
         ?: liveExchangeRate.takeIf { it > 0.0 }
-        ?: 36.85
+        ?: BcvExchangeRateService.getBestAvailableRate(primaryCurrencyState)
+        ?: 0.0
     val totalLimitStr = settings.find { it.key == "total_limit_usd" }?.value ?: "1800.0"
     val totalLimit = totalLimitStr.toDoubleOrNull() ?: 1800.0
 

@@ -70,6 +70,7 @@ class GeminiParserTest {
         assertEquals("ARS", GeminiParser.resolveSupportedCurrency("ARS"))
         assertEquals("EUR", GeminiParser.resolveSupportedCurrency("€"))
         assertEquals("EUR", GeminiParser.resolveSupportedCurrency("EUR"))
+        assertEquals("USDT", GeminiParser.resolveSupportedCurrency("USDT"))
         assertEquals("USD", GeminiParser.resolveSupportedCurrency("$"))
         assertEquals("USD", GeminiParser.resolveSupportedCurrency(""))
     }

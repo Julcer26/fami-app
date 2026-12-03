@@ -74,10 +74,13 @@ class FamilyViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "USD")
 
     val liveExchangeRate: StateFlow<Double> = dataStoreManager.liveExchangeRateFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 904.45)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val secondaryExchangeRate: StateFlow<Double> = dataStoreManager.secondaryExchangeRateFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 1.0)
+
+    val lastRatesUpdatedAtMs: StateFlow<Long> = dataStoreManager.cachedRatesUpdatedAtFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     val appLanguage: StateFlow<String> = dataStoreManager.appLanguageFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.currency.CountryCurrencyConfig.detectSystemLanguageCode())
@@ -193,8 +196,10 @@ class FamilyViewModel(
         managementMode.value.equals("individual", ignoreCase = true) || isPrivilegedRole(familyRole.value)
 
     fun canDeleteTransaction(tx: Transaction): Boolean {
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         return managementMode.value.equals("individual", ignoreCase = true) ||
             isPrivilegedRole(familyRole.value) ||
+            (uid.isNotBlank() && tx.registeredByUid == uid) ||
             tx.registeredBy.equals(_currentUser.value, ignoreCase = true)
     }
 
@@ -278,14 +283,33 @@ class FamilyViewModel(
             }
             val fid = _familyId.value ?: dataStoreManager.familyIdFlow.firstOrNull()
             val activeUser = _currentUser.value.ifBlank { cleanAlias ?: "Usuario Fami" }
+            val resolvedWallets = initialWallets.ifEmpty {
+                listOf(
+                    Wallet(
+                        id = java.util.UUID.randomUUID().toString().take(8),
+                        name = if (languageCode.lowercase().startsWith("en")) "Main Wallet" else "Billetera Principal",
+                        currency = primaryCurr,
+                        balance = 0.0,
+                        isLocal = true,
+                        ownerName = activeUser,
+                        ownerUid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    )
+                )
+            }
             if (!fid.isNullOrBlank()) {
                 repository.setFamilyId(fid)
                 runCatching { repository.populateDefaultsIfNeeded() }
                 runCatching {
+                    repository.insertSetting("country_code", country.code, activeUser)
+                    repository.insertSetting("primary_currency", primaryCurr, activeUser)
+                    repository.insertSetting("secondary_currency", secondaryCurr, activeUser)
+                }
+                runCatching {
                     syncPendingNotebookSetup(
                         userName = activeUser,
                         colorHex = "#D0BCFF",
-                        familyNameOverride = familyName.trim()
+                        familyNameOverride = familyName.trim(),
+                        fallbackWallets = resolvedWallets
                     )
                 }
             }
@@ -295,12 +319,17 @@ class FamilyViewModel(
 
     fun updateAppLanguage(languageCode: String) {
         viewModelScope.launch {
-            val clean = languageCode.trim().lowercase().ifBlank {
-                com.example.currency.CountryCurrencyConfig.detectSystemLanguageCode()
-            }
+            val clean = if (languageCode.trim().lowercase().startsWith("en")) "en" else "es"
             dataStoreManager.setAppLanguage(clean)
+            runCatching {
+                androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
+                    androidx.core.os.LocaleListCompat.forLanguageTags(clean)
+                )
+            }
             val langOpt = com.example.currency.CountryCurrencyConfig.getLanguageOption(clean)
-            notifyUser("Idioma cambiado a ${langOpt.flag} ${langOpt.nativeName}")
+            val msg = if (clean == "en") "Language updated to ${langOpt.flag} ${langOpt.nativeName}"
+            else "Idioma cambiado a ${langOpt.flag} ${langOpt.nativeName}"
+            notifyUser(msg)
         }
     }
 
@@ -384,11 +413,14 @@ class FamilyViewModel(
     fun updateUserAvatar(avatarId: String) {
         viewModelScope.launch {
             dataStoreManager.setUserAvatarId(avatarId)
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
             val user = _currentUser.value
-            if (user.isNotBlank()) {
-                val existing = profiles.value.find { it.name == user }
+            if (user.isNotBlank() || uid.isNotBlank()) {
+                val existing = profiles.value.firstOrNull {
+                    (uid.isNotBlank() && it.uid == uid) || it.name.equals(user, ignoreCase = true)
+                }
                 if (existing != null) {
-                    repository.insertProfile(existing.copy(avatarId = avatarId), user)
+                    repository.insertProfile(existing.copy(avatarId = avatarId, uid = existing.uid.ifBlank { uid }), user)
                 }
             }
             notifyUser("Avatar actualizado ✨")
@@ -409,7 +441,14 @@ class FamilyViewModel(
 
     fun addOrEditWallet(wallet: Wallet) {
         viewModelScope.launch {
-            repository.insertWallet(wallet.copy(ownerName = wallet.ownerName.ifBlank { _currentUser.value }), _currentUser.value)
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            repository.insertWallet(
+                wallet.copy(
+                    ownerName = wallet.ownerName.ifBlank { _currentUser.value },
+                    ownerUid = wallet.ownerUid.ifBlank { uid }
+                ),
+                _currentUser.value
+            )
         }
     }
 
@@ -477,20 +516,42 @@ class FamilyViewModel(
 
     private suspend fun syncExchangeRateFor(code: String, primaryCurr: String, secondaryCurr: String) {
         try {
-            val primaryRate = com.example.api.BcvExchangeRateService.fetchOfficialRateForCountry(code, primaryCurr)
-            if (primaryRate > 0.0) {
-                dataStoreManager.setLiveExchangeRate(primaryRate)
-                repository.updateRateForCountry(code, primaryCurr, "Sistema Fami")
+            val cleanPrimary = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(primaryCurr)
+            val fetchedPrimary = com.example.api.BcvExchangeRateService.fetchOfficialRateForCountry(code, cleanPrimary)
+            val resolvedPrimary = if (fetchedPrimary > 0.0) {
+                fetchedPrimary
+            } else {
+                com.example.api.BcvExchangeRateService.getBestAvailableRate(cleanPrimary) ?: 0.0
             }
-            val secRate = if (secondaryCurr == "NONE" || secondaryCurr.isBlank()) {
+            if (resolvedPrimary > 0.0) {
+                com.example.currency.CurrencyRateStore.putRate(cleanPrimary, resolvedPrimary)
+                dataStoreManager.setLiveExchangeRate(resolvedPrimary)
+                if (!_familyId.value.isNullOrBlank()) {
+                    runCatching { repository.updateRateForCountry(code, cleanPrimary, "Sistema Fami") }
+                }
+            }
+
+            val cleanSec = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(secondaryCurr)
+            val secRate = if (secondaryCurr.equals("NONE", ignoreCase = true) || cleanSec.isBlank()) {
                 1.0
             } else {
-                com.example.api.BcvExchangeRateService.fetchUsdToCurrencyRate(secondaryCurr)
+                val fetchedSec = com.example.api.BcvExchangeRateService.fetchUsdToCurrencyRate(cleanSec)
+                if (fetchedSec > 0.0) fetchedSec
+                else com.example.api.BcvExchangeRateService.getBestAvailableRate(cleanSec) ?: 0.0
             }
             if (secRate > 0.0) {
+                if (!secondaryCurr.equals("NONE", ignoreCase = true)) {
+                    com.example.currency.CurrencyRateStore.putRate(cleanSec, secRate)
+                }
                 dataStoreManager.setSecondaryExchangeRate(secRate)
             }
-        } catch (e: Exception) { }
+            dataStoreManager.saveCachedRatesSnapshot(
+                com.example.currency.CurrencyRateStore.exportToJson(),
+                com.example.currency.CurrencyRateStore.lastUpdatedAtMs
+            )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) { }
     }
 
     fun toggleDarkTheme(isDark: Boolean) {
@@ -506,11 +567,21 @@ class FamilyViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val goals: StateFlow<List<Goal>> = combine(repository.allGoals, _currentUser) { list, user ->
-        list.filter { !it.isPrivate || it.createdBy == user }
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+        list.filter {
+            !it.isPrivate ||
+                (uid.isNotBlank() && it.createdByUid == uid) ||
+                (it.createdByUid.isBlank() && it.createdBy.equals(user, ignoreCase = true))
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val notes: StateFlow<List<Note>> = combine(repository.allNotes, _currentUser) { list, user ->
-        list.filter { !it.isPrivate || it.createdBy == user }
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+        list.filter {
+            !it.isPrivate ||
+                (uid.isNotBlank() && it.createdByUid == uid) ||
+                (it.createdByUid.isBlank() && it.createdBy.equals(user, ignoreCase = true))
+        }
             .sortedWith(
                 compareByDescending<Note> { it.isPinned && !it.isCompleted }
                     .thenBy { it.isCompleted }
@@ -594,8 +665,12 @@ class FamilyViewModel(
     init {
         viewModelScope.launch {
             try {
-                // Esperar la primera lectura real de DataStore para evitar parpadeo del Onboarding
+                // Esperar la primera lectura real de DataStore e hidratar caché offline de tasas
                 dataStoreManager.hasCompletedOnboardingFlow.firstOrNull()
+                val cachedRatesJson = dataStoreManager.cachedRatesJsonFlow.firstOrNull().orEmpty()
+                val cachedRatesAt = dataStoreManager.cachedRatesUpdatedAtFlow.firstOrNull() ?: 0L
+                com.example.currency.CurrencyRateStore.hydrateFromJson(cachedRatesJson, cachedRatesAt)
+
                 val firebaseUser = runCatching {
                     com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
                 }.getOrNull()
@@ -607,15 +682,23 @@ class FamilyViewModel(
                 } else {
                     val fid = dataStoreManager.familyIdFlow.firstOrNull()
                     val name = dataStoreManager.userNameFlow.firstOrNull()
+                    val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "unset"
                     if (!fid.isNullOrBlank() && !name.isNullOrBlank()) {
                         _familyId.value = fid
                         _currentUser.value = name
-                        // Security: keep repository detached until PIN or biometric unlock succeeds
-                        repository.setFamilyId(null)
                         val isEmailProvider = firebaseUser.providerData.any { it.providerId == "password" }
                         if (isEmailProvider && !firebaseUser.isEmailVerified) {
+                            repository.setFamilyId(null)
                             _pendingVerificationEmail.value = firebaseUser.email ?: ""
                             _pendingEmailVerification.value = true
+                        } else if (savedMethod == "none" || savedMethod == "unset") {
+                            // Acceso directo sin PIN ni biometría salvo que el usuario lo haya activado
+                            repository.setFamilyId(fid)
+                            _isAuthenticated.value = true
+                            checkDefaultsAndSync()
+                        } else {
+                            // Security: keep repository detached until PIN or biometric unlock succeeds
+                            repository.setFamilyId(null)
                         }
                     } else {
                         runCatching { com.google.firebase.auth.FirebaseAuth.getInstance().signOut() }
@@ -858,22 +941,28 @@ class FamilyViewModel(
 
     private suspend fun applyAliasUpdateInternal(cleanAlias: String) {
         val oldAlias = _currentUser.value
-        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         val fid = _familyId.value ?: dataStoreManager.familyIdFlow.firstOrNull().orEmpty()
         dataStoreManager.setUserName(cleanAlias)
         _currentUser.value = cleanAlias
-        if (uid != null && fid.isNotBlank()) {
+        if (uid.isNotBlank() && fid.isNotBlank()) {
             runCatching { repository.registerUserMapping(uid, fid, cleanAlias) }
         }
-        val existingProfile = profiles.value.firstOrNull { it.name.equals(oldAlias, ignoreCase = true) }
+        val existingProfile = profiles.value.firstOrNull {
+            (uid.isNotBlank() && it.uid == uid) || it.name.equals(oldAlias, ignoreCase = true)
+        }
         val avatarId = dataStoreManager.userAvatarIdFlow.firstOrNull() ?: existingProfile?.avatarId ?: "woman_1"
         val role = dataStoreManager.familyRoleFlow.firstOrNull() ?: existingProfile?.role ?: "Administrador"
         val colorHex = existingProfile?.colorHex?.ifBlank { "#D0BCFF" } ?: "#D0BCFF"
-        if (existingProfile != null && !existingProfile.name.equals(cleanAlias, ignoreCase = true)) {
+        // Solo eliminar el nodo legado indexado por alias si aún no tenía uid propio
+        if (existingProfile != null && existingProfile.uid.isBlank() && uid.isNotBlank()) {
             runCatching { repository.deleteProfile(existingProfile, cleanAlias) }
         }
         runCatching {
-            repository.insertProfile(UserProfile(name = cleanAlias, colorHex = colorHex, avatarId = avatarId, role = role), cleanAlias)
+            repository.insertProfile(
+                UserProfile(name = cleanAlias, colorHex = colorHex, avatarId = avatarId, role = role, uid = uid),
+                cleanAlias
+            )
         }
     }
 
@@ -901,7 +990,7 @@ class FamilyViewModel(
         }
     }
 
-    fun createFamily(email: String, pin: String, password: String, customFamilyName: String = "", customUserName: String = "") {
+    fun createFamily(email: String, pin: String = "", password: String, customFamilyName: String = "", customUserName: String = "") {
         viewModelScope.launch {
             val cleanEmail = email.trim()
             val cleanPin = pin.trim()
@@ -909,7 +998,7 @@ class FamilyViewModel(
                 _authError.value = "Ingresa un correo electrónico real y válido."
                 return@launch
             }
-            if (cleanPin.length != 5 || !cleanPin.all { it.isDigit() } || cleanPin == "00000") {
+            if (cleanPin.isNotEmpty() && !isValidPin(cleanPin)) {
                 _authError.value = "El PIN debe tener 5 dígitos y no puede ser 00000."
                 return@launch
             }
@@ -937,8 +1026,6 @@ class FamilyViewModel(
                     ?: pendingAlias.takeIf { it.isNotBlank() && !it.contains("@") }
                     ?: "Usuario Fami"
 
-                // Si el correo ya existía en Firebase Auth, verificar si ya tiene un hogar registrado
-                // para restaurarlo sin sobrescribir /users/{uid} ni dejar huérfanos sus datos.
                 var restoredExistingFamily = false
                 val existingSnapshot = if (isRecreatedAccount) {
                     runCatching { repository.getUserMapping(uid) }.getOrNull()
@@ -964,6 +1051,17 @@ class FamilyViewModel(
                     repository.registerFamilyMember(finalFamilyId, uid)
                 }
 
+                // Registrar consentimiento legal explícito
+                runCatching {
+                    com.google.firebase.database.FirebaseDatabase.getInstance().reference
+                        .child("users").child(uid).updateChildren(
+                            mapOf(
+                                "legalConsentVersion" to "2.1",
+                                "legalConsentAt" to System.currentTimeMillis()
+                            )
+                        ).await()
+                }
+
                 dataStoreManager.saveAuthData(
                     familyId = finalFamilyId,
                     userName = finalUserName,
@@ -973,6 +1071,9 @@ class FamilyViewModel(
                 )
                 dataStoreManager.setUserName(finalUserName)
                 dataStoreManager.setOnboardingCompleted(true)
+                if (cleanPin.isEmpty()) {
+                    dataStoreManager.setUnlockMethod("none")
+                }
                 _familyId.value = finalFamilyId
                 repository.setFamilyId(finalFamilyId)
 
@@ -989,14 +1090,18 @@ class FamilyViewModel(
                 }
 
                 _currentUser.value = finalUserName
+                FamiUsageTracker.flushPendingEvents(dataStoreManager.appContext)
+                FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_AUTH_SIGNUP_EMAIL)
 
                 if (isRecreatedAccount || firebaseUser.isEmailVerified) {
                     _pendingEmailVerification.value = false
-                    _needsUnlockMethodChoice.value = true
+                    _needsUnlockMethodChoice.value = false
+                    _isAuthenticated.value = true
+                    checkDefaultsAndSync()
                     val successMsg = if (restoredExistingFamily) {
                         "¡Ya tenías un hogar Fami! Restauramos tu cuenta, $finalUserName ✨"
                     } else {
-                        "¡Cuenta configurada con éxito, $finalUserName! ✨"
+                        "¡Bienvenido a Fami, $finalUserName! ✨"
                     }
                     notifyUser(successMsg)
                 } else {
@@ -1016,7 +1121,7 @@ class FamilyViewModel(
         }
     }
 
-    fun joinFamily(familyCode: String, name: String, pin: String, email: String, password: String) {
+    fun joinFamily(familyCode: String, name: String, pin: String = "", email: String, password: String) {
         viewModelScope.launch {
             val code = normalizeFamilyCode(familyCode)
             val cleanEmail = email.trim()
@@ -1033,7 +1138,7 @@ class FamilyViewModel(
                 _authError.value = "Ingresa un correo electrónico real y válido."
                 return@launch
             }
-            if (!isValidPin(cleanPin)) {
+            if (cleanPin.isNotEmpty() && !isValidPin(cleanPin)) {
                 _authError.value = "El PIN debe tener 5 dígitos y no puede ser 00000."
                 return@launch
             }
@@ -1062,12 +1167,36 @@ class FamilyViewModel(
                     ?: pendingAlias.takeIf { it.isNotBlank() && !it.contains("@") }
                     ?: "Miembro Fami"
 
-                repository.registerFamilyMember(code, uid)
-                val familyValid = repository.verifyJoinedFamilyHasExistingData(code, uid)
-                if (!familyValid) {
-                    throw Exception("El código familiar '$code' no existe. Verifica el código con el administrador del hogar.")
+                val serverRes = repository.callJoinFamilyFunction(
+                    familyCode = code,
+                    userName = cleanName,
+                    validateOnly = false,
+                    leavePreviousFamily = false
+                )
+                if (!serverRes.joined) {
+                    val joinedOk = if (serverRes.serviceUnavailable) {
+                        runCatching { repository.registerFamilyMember(code, uid) }
+                        repository.verifyJoinedFamilyHasExistingData(code, uid)
+                    } else false
+                    if (!joinedOk) {
+                        // Rollback: evitar cuenta fantasma en Firebase Auth si el código no existía
+                        if (isNewAccount) {
+                            runCatching { firebaseUser.delete().await() }
+                        }
+                        throw Exception("El código familiar '$code' no existe. Verifica el código con el administrador del hogar.")
+                    }
+                    repository.registerUserMapping(uid, code, cleanName)
                 }
-                repository.registerUserMapping(uid, code, cleanName)
+
+                runCatching {
+                    com.google.firebase.database.FirebaseDatabase.getInstance().reference
+                        .child("users").child(uid).updateChildren(
+                            mapOf(
+                                "legalConsentVersion" to "2.1",
+                                "legalConsentAt" to System.currentTimeMillis()
+                            )
+                        ).await()
+                }
 
                 dataStoreManager.saveAuthData(
                     familyId = code,
@@ -1079,11 +1208,16 @@ class FamilyViewModel(
                 dataStoreManager.setUserName(cleanName)
                 dataStoreManager.setManagementMode("familiar")
                 dataStoreManager.setOnboardingCompleted(true)
+                if (cleanPin.isEmpty()) {
+                    dataStoreManager.setUnlockMethod("none")
+                }
                 _familyId.value = code
                 repository.setFamilyId(code)
 
                 syncPendingNotebookSetup(userName = cleanName, colorHex = "#EFB8C8", isJoiningExisting = true)
+                syncLocalProfileAndModeFromCloud(code, cleanName)
                 _currentUser.value = cleanName
+                FamiUsageTracker.flushPendingEvents(dataStoreManager.appContext)
                 FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_FAMILY_JOINED_CODE)
 
                 if (isNewAccount && !firebaseUser.isEmailVerified) {
@@ -1092,7 +1226,10 @@ class FamilyViewModel(
                     _pendingEmailVerification.value = true
                     notifyUser("Verifica tu correo ($cleanEmail) para completar el acceso")
                 } else {
-                    _needsUnlockMethodChoice.value = true
+                    _needsUnlockMethodChoice.value = false
+                    _isAuthenticated.value = true
+                    checkDefaultsAndSync()
+                    notifyUser("¡Te uniste al hogar $code con éxito! 🎉")
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -1119,7 +1256,17 @@ class FamilyViewModel(
                 user.reload().await()
                 if (user.isEmailVerified) {
                     _pendingEmailVerification.value = false
-                    _needsUnlockMethodChoice.value = true
+                    val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "none"
+                    if (savedMethod == "pin" || savedMethod == "biometric") {
+                        _needsUnlockMethodChoice.value = true
+                    } else {
+                        val fid = _familyId.value ?: dataStoreManager.familyIdFlow.firstOrNull()
+                        repository.setFamilyId(fid)
+                        _needsUnlockMethodChoice.value = false
+                        _isAuthenticated.value = true
+                        checkDefaultsAndSync()
+                    }
+                    FamiUsageTracker.flushPendingEvents(dataStoreManager.appContext)
                     notifyUser("¡Correo verificado con éxito! ✨")
                 } else {
                     _authError.value = "Tu correo aún no aparece verificado. Abre el enlace en tu bandeja (o Spam) y vuelve a intentarlo."
@@ -1308,18 +1455,29 @@ class FamilyViewModel(
 
                 if (normalizeFamilyCode(joinFamilyCode).isNotBlank()) {
                     val code = normalizeFamilyCode(joinFamilyCode)
-                    repository.registerFamilyMember(code, uid)
-                    val familyValid = repository.verifyJoinedFamilyHasExistingData(code, uid)
-                    if (!familyValid) {
-                        throw Exception("El código familiar '$code' no existe. Verifica el código con el administrador del hogar.")
+                    val serverRes = repository.callJoinFamilyFunction(
+                        familyCode = code,
+                        userName = preferredAlias,
+                        validateOnly = false,
+                        leavePreviousFamily = false
+                    )
+                    if (!serverRes.joined) {
+                        val ok = if (serverRes.serviceUnavailable) {
+                            runCatching { repository.registerFamilyMember(code, uid) }
+                            repository.verifyJoinedFamilyHasExistingData(code, uid)
+                        } else false
+                        if (!ok) {
+                            throw Exception("El código familiar '$code' no existe. Verifica el código con el administrador del hogar.")
+                        }
+                        repository.registerUserMapping(uid, code, preferredAlias)
                     }
                     finalFid = code
                     finalUserName = preferredAlias
-                    repository.registerUserMapping(uid, code, finalUserName)
                     dataStoreManager.setManagementMode("familiar")
                     _familyId.value = code
                     repository.setFamilyId(code)
                     syncPendingNotebookSetup(userName = finalUserName, colorHex = "#EFB8C8", isJoiningExisting = true)
+                    FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_FAMILY_JOINED_CODE)
                     isNewSetup = true
                 } else if (!existingFid.isNullOrBlank() && !existingName.isNullOrBlank()) {
                     val hasInvalidChars = existingName.contains("@") || existingName.contains(".") || existingName.contains("#") || existingName.contains("$") || existingName.contains("[") || existingName.contains("]")
@@ -1343,7 +1501,18 @@ class FamilyViewModel(
                         familyNameOverride = customFamilyName.ifBlank { pendingFamilyName.value },
                         isJoiningExisting = false
                     )
+                    FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_AUTH_SIGNUP_GOOGLE)
                     isNewSetup = true
+                }
+
+                runCatching {
+                    com.google.firebase.database.FirebaseDatabase.getInstance().reference
+                        .child("users").child(uid).updateChildren(
+                            mapOf(
+                                "legalConsentVersion" to "2.1",
+                                "legalConsentAt" to System.currentTimeMillis()
+                            )
+                        ).await()
                 }
 
                 dataStoreManager.saveAuthData(
@@ -1358,14 +1527,19 @@ class FamilyViewModel(
                 _familyId.value = finalFid
                 repository.setFamilyId(finalFid)
                 _currentUser.value = finalUserName
-                if (!isNewSetup) {
+                if (!isNewSetup || normalizeFamilyCode(joinFamilyCode).isNotBlank()) {
                     syncLocalProfileAndModeFromCloud(finalFid, finalUserName)
                 }
 
-                val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "unset"
-                if (isNewSetup || savedMethod == "unset") {
+                FamiUsageTracker.flushPendingEvents(dataStoreManager.appContext)
+                val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "none"
+                if (savedMethod == "pin" || savedMethod == "biometric") {
                     _needsUnlockMethodChoice.value = true
                 } else {
+                    if (savedMethod == "unset" || isNewSetup) {
+                        dataStoreManager.setUnlockMethod("none")
+                    }
+                    _needsUnlockMethodChoice.value = false
                     _isAuthenticated.value = true
                     checkDefaultsAndSync()
                     notifyUser("¡Bienvenido, $finalUserName!")
@@ -1400,19 +1574,25 @@ class FamilyViewModel(
         userName: String,
         colorHex: String,
         familyNameOverride: String = "",
-        isJoiningExisting: Boolean = false
+        isJoiningExisting: Boolean = false,
+        fallbackWallets: List<Wallet> = emptyList()
     ) {
+        val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         val avatarId = dataStoreManager.userAvatarIdFlow.firstOrNull() ?: "woman_1"
         val role = dataStoreManager.familyRoleFlow.firstOrNull() ?: if (isJoiningExisting) "Miembro familiar" else "Administrador"
         val mode = if (isJoiningExisting) "familiar" else (dataStoreManager.managementModeFlow.firstOrNull() ?: "familiar")
         val famName = familyNameOverride.trim().ifBlank { dataStoreManager.pendingFamilyNameFlow.firstOrNull()?.trim().orEmpty() }
         val monthlyInc = dataStoreManager.monthlyIncomeAmountFlow.firstOrNull() ?: 0.0
         val monthlyIncCurr = dataStoreManager.monthlyIncomeCurrencyFlow.firstOrNull() ?: "USD"
-        val liveRate = dataStoreManager.liveExchangeRateFlow.firstOrNull() ?: 36.85
+        val liveRate = dataStoreManager.liveExchangeRateFlow.firstOrNull() ?: 0.0
         val walletsJson = dataStoreManager.pendingWalletsJsonFlow.firstOrNull() ?: "[]"
+        val cCode = dataStoreManager.countryCodeFlow.firstOrNull() ?: "VE"
+        val pCurr = dataStoreManager.primaryCurrencyFlow.firstOrNull() ?: "VES"
+        val sCurr = dataStoreManager.secondaryCurrencyFlow.firstOrNull() ?: "USD"
+        val lang = dataStoreManager.appLanguageFlow.firstOrNull() ?: "es"
 
         repository.insertProfile(
-            UserProfile(name = userName, colorHex = colorHex, avatarId = avatarId, role = role),
+            UserProfile(name = userName, colorHex = colorHex, avatarId = avatarId, role = role, uid = uid),
             userName
         )
 
@@ -1421,27 +1601,47 @@ class FamilyViewModel(
                 repository.insertSetting("family_name", famName, userName)
             }
             repository.insertSetting("management_mode", mode, userName)
+            repository.insertSetting("country_code", cCode, userName)
+            repository.insertSetting("primary_currency", pCurr, userName)
+            repository.insertSetting("secondary_currency", sCurr, userName)
 
             if (monthlyInc > 0.0) {
                 val normCurr = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(monthlyIncCurr)
                 val resolvedRate = when {
-                    normCurr == "USD" -> 1.0
+                    normCurr == "USD" || normCurr == "USDT" -> 1.0
                     normCurr.equals(primaryCurrency.value, ignoreCase = true) && liveRate > 0.0 -> liveRate
-                    else -> com.example.api.BcvExchangeRateService.fetchUsdToCurrencyRate(normCurr)
+                    else -> {
+                        val fetched = com.example.api.BcvExchangeRateService.fetchUsdToCurrencyRate(normCurr)
+                        if (fetched > 0.0) fetched else com.example.api.BcvExchangeRateService.getBestAvailableRate(normCurr) ?: 0.0
+                    }
                 }
                 repository.insertSetting("monthly_income_amount", String.format(java.util.Locale.US, "%.2f", monthlyInc), userName)
                 repository.insertSetting("monthly_income_currency", normCurr, userName)
                 if (resolvedRate > 0.0) {
-                    val amountUsd = if (normCurr == "USD") monthlyInc else monthlyInc / resolvedRate
+                    val amountUsd = if (normCurr == "USD" || normCurr == "USDT") monthlyInc else monthlyInc / resolvedRate
                     repository.insertSetting("total_limit_usd", String.format(java.util.Locale.US, "%.2f", amountUsd), userName)
                 }
             }
         }
 
-        val initialWallets = dataStoreManager.parseWalletsJson(walletsJson)
-        if (initialWallets.isNotEmpty()) {
-            initialWallets.forEach { w ->
-                repository.insertWallet(w.copy(ownerName = userName), userName)
+        val initialWallets = dataStoreManager.parseWalletsJson(walletsJson).ifEmpty { fallbackWallets }
+        val walletsToCreate = if (initialWallets.isNotEmpty() || wallets.value.isNotEmpty()) {
+            initialWallets
+        } else {
+            listOf(
+                Wallet(
+                    name = if (lang.startsWith("en")) "Main Wallet" else "Billetera Principal",
+                    currency = pCurr,
+                    balance = 0.0,
+                    isLocal = true,
+                    ownerName = userName,
+                    ownerUid = uid
+                )
+            )
+        }
+        if (walletsToCreate.isNotEmpty()) {
+            walletsToCreate.forEach { w ->
+                repository.insertWallet(w.copy(ownerName = userName, ownerUid = w.ownerUid.ifBlank { uid }), userName)
             }
             dataStoreManager.clearPendingWallets()
         }
@@ -1452,22 +1652,51 @@ class FamilyViewModel(
         try {
             val dbRef = com.google.firebase.database.FirebaseDatabase.getInstance().reference
                 .child("families").child(familyId)
-            val modeSnap = dbRef.child("app_settings").child("management_mode").child("value").get().await()
-            val cloudMode = modeSnap.getValue(String::class.java)?.trim().orEmpty()
+            val settingsSnap = dbRef.child("app_settings").get().await()
+            val cloudMode = settingsSnap.child("management_mode").child("value").getValue(String::class.java)?.trim().orEmpty()
             if (cloudMode.equals("individual", ignoreCase = true) || cloudMode.equals("familiar", ignoreCase = true)) {
                 dataStoreManager.setManagementMode(cloudMode.lowercase())
             }
-            val safeKey = userName.trim().replace(Regex("[.#$\\[\\]/]"), "_")
-            if (safeKey.isNotBlank()) {
-                val profSnap = dbRef.child("user_profiles").child(safeKey).get().await()
-                val profile = profSnap.getValue(UserProfile::class.java)
-                if (profile != null) {
-                    if (profile.role.isNotBlank()) {
-                        dataStoreManager.setFamilyRole(profile.role)
+
+            // Sincronizar configuración regional del hogar e hidratar tasas guardadas
+            val cloudCountry = settingsSnap.child("country_code").child("value").getValue(String::class.java)?.trim().orEmpty()
+            val cloudPrimary = settingsSnap.child("primary_currency").child("value").getValue(String::class.java)?.trim().orEmpty()
+            val cloudSecondary = settingsSnap.child("secondary_currency").child("value").getValue(String::class.java)?.trim().orEmpty()
+            if (cloudCountry.isNotBlank() && cloudPrimary.isNotBlank()) {
+                dataStoreManager.setCountryAndCurrency(
+                    cloudCountry,
+                    cloudPrimary,
+                    cloudSecondary.ifBlank { "USD" }
+                )
+            }
+            settingsSnap.children.forEach { settingChild ->
+                val k = settingChild.key.orEmpty()
+                val v = settingChild.child("value").getValue(String::class.java)?.toDoubleOrNull()
+                if (v != null && v > 0.0) {
+                    when {
+                        k.startsWith("rate_") -> com.example.currency.CurrencyRateStore.putRate(k.removePrefix("rate_"), v)
+                        k == "bcv_rate" -> com.example.currency.CurrencyRateStore.putRate("VES", v)
                     }
-                    if (profile.avatarId.isNotBlank()) {
-                        dataStoreManager.setUserAvatarId(profile.avatarId)
-                    }
+                }
+            }
+
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            var profile: UserProfile? = null
+            if (uid.isNotBlank()) {
+                profile = dbRef.child("user_profiles").child(uid).get().await().getValue(UserProfile::class.java)
+            }
+            if (profile == null) {
+                val safeKey = userName.trim().replace(Regex("[.#$\\[\\]/]"), "_")
+                if (safeKey.isNotBlank()) {
+                    profile = dbRef.child("user_profiles").child(safeKey).get().await().getValue(UserProfile::class.java)
+                }
+            }
+            if (profile != null) {
+                if (profile.role.isNotBlank()) {
+                    dataStoreManager.setFamilyRole(profile.role)
+                }
+                if (profile.avatarId.isNotBlank()) {
+                    dataStoreManager.setUserAvatarId(profile.avatarId)
                 }
             }
         } catch (e: Exception) {
@@ -1475,7 +1704,7 @@ class FamilyViewModel(
         }
     }
 
-    fun loginExisting(email: String, password: String, pin: String) {
+    fun loginExisting(email: String, password: String, pin: String = "") {
         viewModelScope.launch {
             val cleanEmail = email.trim()
             val cleanPin = pin.trim()
@@ -1483,7 +1712,7 @@ class FamilyViewModel(
                 _authError.value = "Ingresa un correo electrónico válido."
                 return@launch
             }
-            if (cleanPin.length != 5 || !cleanPin.all { it.isDigit() } || cleanPin == "00000") {
+            if (cleanPin.isNotEmpty() && !isValidPin(cleanPin)) {
                 _authError.value = "El PIN debe tener 5 dígitos y no puede ser 00000."
                 return@launch
             }
@@ -1503,8 +1732,6 @@ class FamilyViewModel(
                 val finalUserName: String
                 val wasRecreated: Boolean
                 if (fid.isNullOrBlank() || userName.isNullOrBlank()) {
-                    // Si el usuario había eliminado su cuenta antes (borrando /users/{uid}),
-                    // reconstruimos su espacio familiar automáticamente al iniciar sesión.
                     finalFid = UUID.randomUUID().toString().substring(0, 8).uppercase()
                     val pendingAlias = dataStoreManager.pendingUserAliasFlow.firstOrNull()?.trim().orEmpty()
                     finalUserName = pendingAlias.takeIf { it.isNotBlank() && !it.contains("@") }
@@ -1538,20 +1765,35 @@ class FamilyViewModel(
                 dataStoreManager.setUserName(finalUserName)
                 dataStoreManager.setOnboardingCompleted(true)
                 _familyId.value = finalFid
-                repository.setFamilyId(finalFid)
                 _currentUser.value = finalUserName
+
+                // Exigir verificación real de correo en login por contraseña
+                val isEmailProvider = firebaseUser.providerData.any { it.providerId == "password" }
+                if (isEmailProvider && !firebaseUser.isEmailVerified) {
+                    repository.setFamilyId(null)
+                    runCatching { firebaseUser.sendEmailVerification().await() }
+                    _pendingVerificationEmail.value = cleanEmail
+                    _pendingEmailVerification.value = true
+                    notifyUser("Verifica tu correo ($cleanEmail) antes de entrar.")
+                    return@launch
+                }
+
+                repository.setFamilyId(finalFid)
                 if (!wasRecreated) {
                     syncLocalProfileAndModeFromCloud(finalFid, finalUserName)
                 }
 
-                val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "unset"
-                if (savedMethod == "unset") {
-                    _needsUnlockMethodChoice.value = true
-                } else {
-                    _isAuthenticated.value = true
-                    checkDefaultsAndSync()
-                    notifyUser("¡Bienvenido de vuelta, $finalUserName!")
+                FamiUsageTracker.flushPendingEvents(dataStoreManager.appContext)
+                val savedMethod = dataStoreManager.unlockMethodFlow.firstOrNull() ?: "none"
+                if (cleanPin.isNotEmpty() && savedMethod == "unset") {
+                    dataStoreManager.setUnlockMethod("pin")
+                } else if (savedMethod == "unset") {
+                    dataStoreManager.setUnlockMethod("none")
                 }
+                _needsUnlockMethodChoice.value = false
+                _isAuthenticated.value = true
+                checkDefaultsAndSync()
+                notifyUser("¡Bienvenido de vuelta, $finalUserName!")
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 val msg = mapFirebaseAuthError(e)
@@ -1654,6 +1896,7 @@ class FamilyViewModel(
                 return@launch
             }
             val user = _currentUser.value
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
             val resolvedWalletId = walletId.ifBlank {
                 wallets.value.firstOrNull { it.currency.equals(currency, ignoreCase = true) }?.id.orEmpty()
             }
@@ -1663,6 +1906,7 @@ class FamilyViewModel(
                 description = description,
                 date = date,
                 registeredBy = user,
+                registeredByUid = uid,
                 currency = currency,
                 originalAmount = originalAmount,
                 isIncome = isIncome,
@@ -1674,6 +1918,7 @@ class FamilyViewModel(
             try {
                 val alertMessage = repository.insertTransaction(tx, user, isNewEntry = true)
                 FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_TX_MANUAL)
+                FamiUsageTracker.trackFirstTransactionOnce(dataStoreManager.appContext)
                 val msg = alertMessage ?: "¡Guardado!: $originalAmount $currency en '$description'"
                 notifyUser(msg)
                 onFinished?.invoke(true, msg)
@@ -1737,14 +1982,17 @@ class FamilyViewModel(
         if (clean.isBlank()) return
         viewModelScope.launch {
             dataStoreManager.setFamilyRole(clean)
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
             val user = _currentUser.value
-            if (user.isNotBlank()) {
-                val existing = profiles.value.find { it.name.equals(user, ignoreCase = true) }
+            if (user.isNotBlank() || uid.isNotBlank()) {
+                val existing = profiles.value.firstOrNull {
+                    (uid.isNotBlank() && it.uid == uid) || it.name.equals(user, ignoreCase = true)
+                }
                 val avatarId = dataStoreManager.userAvatarIdFlow.firstOrNull() ?: existing?.avatarId ?: "woman_1"
                 val colorHex = existing?.colorHex?.ifBlank { "#D0BCFF" } ?: "#D0BCFF"
                 runCatching {
                     repository.insertProfile(
-                        UserProfile(name = user, colorHex = colorHex, avatarId = avatarId, role = clean),
+                        UserProfile(name = user, colorHex = colorHex, avatarId = avatarId, role = clean, uid = existing?.uid?.ifBlank { uid } ?: uid),
                         user
                     )
                 }
@@ -1787,13 +2035,30 @@ class FamilyViewModel(
             val userName = _currentUser.value.ifBlank { dataStoreManager.userNameFlow.firstOrNull().orEmpty() }
                 .ifBlank { "Miembro Fami" }
             try {
-                repository.registerFamilyMember(code, uid)
-                val familyValid = repository.verifyJoinedFamilyHasExistingData(code, uid)
-                if (!familyValid) {
-                    onResult(false, "El código '$code' no existe. Verifica con el administrador del hogar.")
-                    return@launch
+                val serverRes = repository.callJoinFamilyFunction(
+                    familyCode = code,
+                    userName = userName,
+                    validateOnly = false,
+                    leavePreviousFamily = true
+                )
+                if (!serverRes.joined) {
+                    val valid = if (serverRes.serviceUnavailable) {
+                        runCatching { repository.registerFamilyMember(code, uid) }
+                        repository.verifyJoinedFamilyHasExistingData(code, uid)
+                    } else false
+                    if (!valid) {
+                        onResult(false, "El código '$code' no existe. Verifica con el administrador del hogar.")
+                        return@launch
+                    }
+                    // Limpiar membresía y notificaciones del hogar anterior para evitar notificaciones fantasma
+                    if (!currentFid.isNullOrBlank()) {
+                        val dbRoot = com.google.firebase.database.FirebaseDatabase.getInstance().reference
+                        runCatching { dbRoot.child("families").child(currentFid).child("fcm_tokens").child(uid).removeValue().await() }
+                        runCatching { dbRoot.child("families").child(currentFid).child("members").child(uid).removeValue().await() }
+                    }
+                    repository.registerUserMapping(uid, code, userName)
                 }
-                repository.registerUserMapping(uid, code, userName)
+
                 dataStoreManager.saveAuthData(
                     familyId = code,
                     userName = userName,
@@ -1811,10 +2076,11 @@ class FamilyViewModel(
                 repository.setFamilyId(code)
                 runCatching {
                     repository.insertProfile(
-                        UserProfile(name = userName, colorHex = "#EFB8C8", avatarId = avatarId, role = role),
+                        UserProfile(name = userName, colorHex = "#EFB8C8", avatarId = avatarId, role = role, uid = uid),
                         userName
                     )
                 }
+                syncLocalProfileAndModeFromCloud(code, userName)
                 syncFcmTokenAndWorker()
                 FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_FAMILY_JOINED_CODE)
                 val msg = "¡Te uniste al hogar $code con éxito! 🎉"
@@ -1892,18 +2158,34 @@ class FamilyViewModel(
             _nlpError.value = null
             try {
                 val user = _currentUser.value
+                val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
                 val customKey = settings.value.find { it.key == "gemini_api_key" }?.value
-                val categoryNameList = categories.value.map { it.categoryName }.ifEmpty { listOf("Alimentos", "Servicios", "Otros") }
-                val (transaction, error, successMsg) = GeminiParser.parseTextToTransaction(inputText, user, categoryNameList, customKey)
+                val lang = appLanguage.value
+                val fallbackCats = if (lang.startsWith("en")) listOf("Food", "Utilities", "Other") else listOf("Alimentos", "Servicios", "Otros")
+                val categoryNameList = categories.value.map { it.categoryName }.ifEmpty { fallbackCats }
+                val (transaction, error, successMsg) = GeminiParser.parseTextToTransaction(
+                    userInput = inputText,
+                    user = user,
+                    availableCategories = categoryNameList,
+                    customUserKey = customKey,
+                    appLanguage = lang,
+                    countryCode = countryCode.value,
+                    primaryCurrency = primaryCurrency.value,
+                    secondaryCurrency = secondaryCurrency.value
+                )
                 if (error != null) {
+                    if (error.contains("AI_QUOTA_REACHED", ignoreCase = true) || error.contains("límite mensual", ignoreCase = true) || error.contains("monthly free AI quota", ignoreCase = true)) {
+                        FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_AI_QUOTA_REACHED)
+                    }
                     _nlpError.value = error
                     onFinished?.invoke(false, error)
                 } else if (transaction != null) {
                     val resolvedWalletId = walletId.ifBlank {
                         wallets.value.firstOrNull { it.currency.equals(transaction.currency, ignoreCase = true) }?.id.orEmpty()
                     }
-                    repository.insertTransaction(transaction.copy(walletId = resolvedWalletId), user, isNewEntry = true)
+                    repository.insertTransaction(transaction.copy(walletId = resolvedWalletId, registeredByUid = uid), user, isNewEntry = true)
                     FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_TX_VOICE_NLP)
+                    FamiUsageTracker.trackFirstTransactionOnce(dataStoreManager.appContext)
                     val finalMsg = successMsg.ifBlank { "IA registró gasto/ingreso exitosamente." }
                     notifyUser(finalMsg)
                     onFinished?.invoke(true, finalMsg)
@@ -1925,7 +2207,18 @@ class FamilyViewModel(
 
     fun addChore(title: String, assignedTo: String, description: String, priority: String, category: String = "General", isPrivate: Boolean = false) {
         viewModelScope.launch {
-            val chore = Chore(title = title, assignedTo = assignedTo, createdBy = _currentUser.value, description = description, priority = priority, category = category)
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            val assignedUid = profiles.value.firstOrNull { it.name.equals(assignedTo, ignoreCase = true) }?.uid.orEmpty()
+            val chore = Chore(
+                title = title,
+                assignedTo = assignedTo,
+                assignedToUid = assignedUid,
+                createdBy = _currentUser.value,
+                createdByUid = uid,
+                description = description,
+                priority = priority,
+                category = category
+            )
             chore.isPrivate = isPrivate
             repository.insertChore(chore, _currentUser.value)
             FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_CHORE_CREATED)
@@ -1955,7 +2248,15 @@ class FamilyViewModel(
 
     fun addShoppingItem(name: String, quantity: String, isPrivate: Boolean = false, listName: String = "General") {
         viewModelScope.launch {
-            val item = ShoppingItem(name = name, quantity = quantity, addedBy = _currentUser.value, dateAdded = System.currentTimeMillis(), listName = listName)
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            val item = ShoppingItem(
+                name = name,
+                quantity = quantity,
+                addedBy = _currentUser.value,
+                addedByUid = uid,
+                dateAdded = System.currentTimeMillis(),
+                listName = listName
+            )
             item.isPrivate = isPrivate
             repository.insertShoppingItem(item, _currentUser.value)
             FamiUsageTracker.track(dataStoreManager.appContext, FamiUsageTracker.FEATURE_SHOPPING_ADDED)
@@ -2004,6 +2305,7 @@ class FamilyViewModel(
     ) {
         viewModelScope.launch {
             val user = _currentUser.value
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
             val cleanSaved = savedAmount.coerceAtLeast(0.0)
             val completedNow = targetAmount != null && targetAmount > 0.0 && cleanSaved >= targetAmount
             if (completedNow) triggerConfetti()
@@ -2013,6 +2315,7 @@ class FamilyViewModel(
                 savedAmount = cleanSaved,
                 currency = currency.trim().uppercase().ifBlank { primaryCurrency.value },
                 createdBy = user,
+                createdByUid = uid,
                 createdDate = System.currentTimeMillis(),
                 isCompleted = completedNow,
                 isPrivate = isPrivate
@@ -2069,10 +2372,12 @@ class FamilyViewModel(
     ) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
+            val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
             val note = Note(
                 title = title,
                 content = content,
                 createdBy = _currentUser.value,
+                createdByUid = uid,
                 createdDate = now,
                 isPrivate = isPrivate,
                 colorKey = colorKey,

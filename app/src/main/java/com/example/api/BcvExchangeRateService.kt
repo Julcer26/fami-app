@@ -32,16 +32,24 @@ object BcvExchangeRateService {
 
     fun getCachedRate(currencyCode: String): Double? {
         val norm = CountryCurrencyConfig.normalizeCurrencyCode(currencyCode)
-        if (norm == "USD") return 1.0
+        if (norm == "USD" || norm == "USDT") return 1.0
         val now = System.currentTimeMillis()
         val entry = rateCache[norm]
         if (entry != null && entry.value > 0.0 && (now - entry.timestampMs) < CURRENT_RATE_TTL_MS) {
             return entry.value
         }
         if ((now - globalRatesTimestampMs) < CURRENT_RATE_TTL_MS) {
-            return globalRatesCache[norm]?.takeIf { it > 0.0 }
+            globalRatesCache[norm]?.takeIf { it > 0.0 }?.let { return it }
         }
-        return null
+        return com.example.currency.CurrencyRateStore.getRate(norm)
+    }
+
+    fun getBestAvailableRate(currencyCode: String): Double? {
+        val norm = CountryCurrencyConfig.normalizeCurrencyCode(currencyCode)
+        if (norm == "USD" || norm == "USDT") return 1.0
+        rateCache[norm]?.value?.takeIf { it > 0.0 }?.let { return it }
+        globalRatesCache[norm]?.takeIf { it > 0.0 }?.let { return it }
+        return com.example.currency.CurrencyRateStore.getRate(norm)
     }
 
     private fun getFreshCurrentRate(key: String): Double? {
@@ -52,7 +60,9 @@ object BcvExchangeRateService {
 
     private fun putCurrentRate(key: String, value: Double) {
         if (value > 0.0 && !value.isNaN() && !value.isInfinite()) {
-            rateCache[key] = CachedRate(value, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            rateCache[key] = CachedRate(value, now)
+            com.example.currency.CurrencyRateStore.putRate(key, value, now)
         }
     }
 
@@ -115,7 +125,7 @@ object BcvExchangeRateService {
         localCurrency: String = "VES"
     ): Double = withContext(Dispatchers.IO) {
         val curr = CountryCurrencyConfig.normalizeCurrencyCode(localCurrency)
-        if (curr == "USD") return@withContext 1.0
+        if (curr == "USD" || curr == "USDT") return@withContext 1.0
         if (curr == "NONE") return@withContext 0.0
         val code = countryCode.trim().uppercase()
         when {
@@ -131,7 +141,7 @@ object BcvExchangeRateService {
         val rawUpper = currencyCode.trim().uppercase()
         if (rawUpper == "NONE" || rawUpper.isBlank()) return@withContext 0.0
         val curr = CountryCurrencyConfig.normalizeCurrencyCode(rawUpper)
-        if (curr == "USD") return@withContext 1.0
+        if (curr == "USD" || curr == "USDT") return@withContext 1.0
         when (curr) {
             "VES" -> fetchOfficialRate()
             "COP" -> fetchColombiaRate()
@@ -238,6 +248,7 @@ object BcvExchangeRateService {
                                 val v = rates.optDouble(k, 0.0)
                                 if (v > 0.0 && !v.isNaN() && !v.isInfinite()) {
                                     globalRatesCache[k] = v
+                                    com.example.currency.CurrencyRateStore.putRate(k, v, fetchedAt)
                                 }
                             }
                             globalRatesTimestampMs = fetchedAt

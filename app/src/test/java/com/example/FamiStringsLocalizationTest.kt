@@ -11,17 +11,14 @@ import java.util.Locale
 class FamiStringsLocalizationTest {
 
     @Test
-    fun supportedLanguages_containsExpectedTenCoreLanguages() {
+    fun supportedLanguages_containsSpanishAndEnglish() {
         val codes = CountryCurrencyConfig.SUPPORTED_LANGUAGES.map { it.code }.toSet()
-        assertEquals(10, codes.size)
-        assertEquals(
-            setOf("es", "en", "pt", "fr", "it", "de", "zh", "ja", "ko", "ar"),
-            codes
-        )
+        assertEquals(2, codes.size)
+        assertEquals(setOf("es", "en"), codes)
     }
 
     @Test
-    fun famiStrings_providesCompleteNonBlankTranslationsForAllTenLanguages() {
+    fun famiStrings_providesCompleteNonBlankTranslationsForSpanishAndEnglish() {
         val spanish = FamiStrings.get("es")
         for (lang in CountryCurrencyConfig.SUPPORTED_LANGUAGES) {
             val s = FamiStrings.get(lang.code)
@@ -36,12 +33,18 @@ class FamiStringsLocalizationTest {
             assertTrue("Missing recurringCreateBtn for ${lang.code}", s.recurringCreateBtn.isNotBlank())
             assertTrue("Missing save/cancel for ${lang.code}", s.save.isNotBlank() && s.cancel.isNotBlank())
             assertTrue("Missing delete/edit for ${lang.code}", s.delete.isNotBlank() && s.edit.isNotBlank())
+            assertTrue("Missing authWelcomeTitle for ${lang.code}", s.authWelcomeTitle.isNotBlank())
 
             if (lang.code != "es") {
                 assertNotEquals(
                     "Expected distinct settingsTitle translation for ${lang.code}",
                     spanish.settingsTitle,
                     s.settingsTitle
+                )
+                assertNotEquals(
+                    "Expected distinct authWelcomeTitle translation for ${lang.code}",
+                    spanish.authWelcomeTitle,
+                    s.authWelcomeTitle
                 )
             }
 
@@ -58,11 +61,11 @@ class FamiStringsLocalizationTest {
     }
 
     @Test
-    fun detectSystemLanguageCode_fallsBackToSpanishForUnsupportedLocale() {
+    fun detectSystemLanguageCode_selectsEnglishOrDefaultsToSpanish() {
         val prev = Locale.getDefault()
         try {
-            Locale.setDefault(Locale.FRANCE)
-            assertEquals("fr", CountryCurrencyConfig.detectSystemLanguageCode())
+            Locale.setDefault(Locale.US)
+            assertEquals("en", CountryCurrencyConfig.detectSystemLanguageCode())
 
             Locale.setDefault(Locale.forLanguageTag("ru-RU"))
             assertEquals("es", CountryCurrencyConfig.detectSystemLanguageCode())

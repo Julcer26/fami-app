@@ -131,8 +131,9 @@ object CountryCurrencyConfig {
 
     val AVAILABLE_CURRENCIES: List<CurrencyOption> by lazy {
         val curated = listOf(
-            CurrencyOption("USD", "Dólar Estadounidense", "$"),
+            CurrencyOption("USD", "Dólar Estadounidense / US Dollar", "$"),
             CurrencyOption("EUR", "Euro", "€"),
+            CurrencyOption("USDT", "Tether (USDT)", "USDT"),
             CurrencyOption("VES", "Bolívar Venezolano", "Bs."),
             CurrencyOption("COP", "Peso Colombiano", "$"),
             CurrencyOption("MXN", "Peso Mexicano", "$"),
@@ -163,15 +164,7 @@ object CountryCurrencyConfig {
 
     val SUPPORTED_LANGUAGES = listOf(
         LanguageOption("es", "Español", "Español", "🇪🇸"),
-        LanguageOption("en", "Inglés", "English", "🇺🇸"),
-        LanguageOption("pt", "Portugués", "Português", "🇧🇷"),
-        LanguageOption("fr", "Francés", "Français", "🇫🇷"),
-        LanguageOption("it", "Italiano", "Italiano", "🇮🇹"),
-        LanguageOption("de", "Alemán", "Deutsch", "🇩🇪"),
-        LanguageOption("zh", "Chino", "中文", "🇨🇳"),
-        LanguageOption("ja", "Japonés", "日本語", "🇯🇵"),
-        LanguageOption("ko", "Coreano", "한국어", "🇰🇷"),
-        LanguageOption("ar", "Árabe", "العربية", "🇸🇦")
+        LanguageOption("en", "English", "English", "🇺🇸")
     )
 
     val FAMILY_ROLES = listOf(

@@ -49,6 +49,8 @@ class DataStoreManager(private val context: Context) {
         val SAVED_AUTH_SECRET = stringPreferencesKey("saved_auth_secret")
         val AUTH_PROVIDER = stringPreferencesKey("auth_provider") // "email" | "google"
         val PENDING_USER_ALIAS = stringPreferencesKey("pending_user_alias")
+        val CACHED_RATES_JSON = stringPreferencesKey("cached_rates_json")
+        val CACHED_RATES_UPDATED_AT = androidx.datastore.preferences.core.longPreferencesKey("cached_rates_updated_at")
     }
 
     val familyIdFlow: Flow<String?> = context.dataStore.data.map { it[FAMILY_ID] }
@@ -59,8 +61,10 @@ class DataStoreManager(private val context: Context) {
     val countryCodeFlow: Flow<String> = context.dataStore.data.map { it[COUNTRY_CODE] ?: "VE" }
     val primaryCurrencyFlow: Flow<String> = context.dataStore.data.map { it[PRIMARY_CURRENCY] ?: "VES" }
     val secondaryCurrencyFlow: Flow<String> = context.dataStore.data.map { it[SECONDARY_CURRENCY] ?: "USD" }
-    val liveExchangeRateFlow: Flow<Double> = context.dataStore.data.map { it[LIVE_EXCHANGE_RATE] ?: 904.45 }
+    val liveExchangeRateFlow: Flow<Double> = context.dataStore.data.map { it[LIVE_EXCHANGE_RATE] ?: 0.0 }
     val secondaryExchangeRateFlow: Flow<Double> = context.dataStore.data.map { it[SECONDARY_EXCHANGE_RATE] ?: 1.0 }
+    val cachedRatesJsonFlow: Flow<String> = context.dataStore.data.map { it[CACHED_RATES_JSON] ?: "" }
+    val cachedRatesUpdatedAtFlow: Flow<Long> = context.dataStore.data.map { it[CACHED_RATES_UPDATED_AT] ?: 0L }
     val appLanguageFlow: Flow<String> = context.dataStore.data.map {
         it[APP_LANGUAGE] ?: CountryCurrencyConfig.detectSystemLanguageCode()
     }
@@ -233,6 +237,13 @@ class DataStoreManager(private val context: Context) {
     suspend fun setSecondaryExchangeRate(rate: Double) {
         context.dataStore.edit { prefs ->
             prefs[SECONDARY_EXCHANGE_RATE] = rate
+        }
+    }
+
+    suspend fun saveCachedRatesSnapshot(ratesJson: String, updatedAtMs: Long) {
+        context.dataStore.edit { prefs ->
+            prefs[CACHED_RATES_JSON] = ratesJson
+            prefs[CACHED_RATES_UPDATED_AT] = updatedAtMs
         }
     }
 

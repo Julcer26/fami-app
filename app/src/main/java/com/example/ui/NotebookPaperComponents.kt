@@ -42,6 +42,7 @@ import com.example.ui.theme.*
 fun Tactile3DButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     faceColor: Color = FamiCoral,
     lipColor: Color = Lip3DCoral,
     borderColor: Color = FamiTheme.paper.border,
@@ -54,10 +55,11 @@ fun Tactile3DButton(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressOffset by animateDpAsState(
-        targetValue = if (isPressed) (lipHeight - 1.dp).coerceAtLeast(0.dp) else 0.dp,
+        targetValue = if (enabled && isPressed) (lipHeight - 1.dp).coerceAtLeast(0.dp) else 0.dp,
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh),
         label = "3dPressOffset"
     )
+    val effectiveFaceColor = if (enabled) faceColor else faceColor.copy(alpha = 0.65f)
 
     Box(
         modifier = modifier
@@ -80,9 +82,10 @@ fun Tactile3DButton(
             }
             .offset(y = pressOffset)
             .clip(RoundedCornerShape(cornerRadius))
-            .background(faceColor)
+            .background(effectiveFaceColor)
             .border(1.8.dp, borderColor, RoundedCornerShape(cornerRadius))
             .clickable(
+                enabled = enabled,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick

@@ -32,22 +32,28 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run Core Unit Tests
-        run: ./gradlew testDebugUnitTest --tests "com.example.MainActivityLaunchTest" --tests "com.example.CountryCurrencyConfigTest" --tests "com.example.OtaUpdateManagerTest" --tests "com.example.FamiUsageTrackerTest" --tests "com.example.TaskNotificationHelperTest" --tests "com.example.FamiStringsLocalizationTest" --tests "com.example.LocalCryptoBoxTest" --tests "com.example.GeminiParserTest" --tests "com.example.ExampleUnitTest" --no-daemon
+        run: ./gradlew testDirectApkDebugUnitTest --tests "com.example.MainActivityLaunchTest" --tests "com.example.CountryCurrencyConfigTest" --tests "com.example.OtaUpdateManagerTest" --tests "com.example.FamiUsageTrackerTest" --tests "com.example.CurrencyRateStoreTest" --tests "com.example.TaskNotificationHelperTest" --tests "com.example.FamiStringsLocalizationTest" --tests "com.example.LocalCryptoBoxTest" --tests "com.example.GeminiParserTest" --tests "com.example.ExampleUnitTest" --no-daemon
 
-      - name: Build Release and Debug APKs
-        run: ./gradlew assembleRelease assembleDebug --no-daemon
+      - name: Build Direct APK (Release + Debug) & Play Store AAB
+        run: ./gradlew assembleDirectApkRelease assembleDirectApkDebug bundlePlayStoreRelease --no-daemon
 
-      - name: Upload Release APK Artifact
+      - name: Upload Direct Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Fami-app-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/directApk/release/app-directApk-release.apk
 
-      - name: Upload Debug APK Artifact
+      - name: Upload Direct Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Fami-app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/directApk/debug/app-directApk-debug.apk
+
+      - name: Upload Play Store Release AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fami-playStore-release-aab
+          path: app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab
 
       - name: Publish GitHub Release & Update OTA Manifest
         if: github.ref == 'refs/heads/main'
@@ -56,7 +62,7 @@ jobs:
         run: |
           VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
           VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_SRC="app/build/outputs/apk/directApk/release/app-directApk-release.apk"
           APK_NAME="Fami_v${VERSION_NAME}.apk"
           cp "$APK_SRC" "$APK_NAME"
           APK_SHA256=$(sha256sum "$APK_NAME" | awk '{print toupper($1)}')
@@ -68,7 +74,7 @@ jobs:
           else
             gh release create "$TAG" "$APK_NAME" \
               --title "Fami ${TAG} (Build ${VERSION_CODE})" \
-              --notes "Actualización oficial de Fami ${TAG} (Build ${VERSION_CODE}). Mascota Fami 2D estilo sticker editorial, Landing Page v3.13.0 con sección de planes Freemium/Pro, analítica first-party anónima sin rastreadores de anuncios (y exportación mensual a Google Sheets), y Términos/Privacidad actualizados."
+              --notes "Arquitectura Fami ${TAG} (Build ${VERSION_CODE}): flavors duales Google Play (.aab) + OTA directo (.apk), seguridad RTDB/Storage reforzada con validación y cuotas IA en Cloud Functions, identidad por UID, Onboarding de 2 pasos (<45s) y Auth unificado con Credential Manager sin PIN obligatorio, motor multi-moneda offline-first con soporte USDT y localización bilingüe 100% Español/Inglés."
           fi
 
           python3 - <<PY
@@ -79,7 +85,7 @@ jobs:
               "latestVersionName": "${VERSION_NAME}",
               "latestApkUrl": "${APK_URL}",
               "apkSha256": "${APK_SHA256}",
-              "changelog": "v${VERSION_NAME} (Build ${VERSION_CODE}): Nueva mascota Fami 2D estilo sticker troquelado, analítica anónima de funciones para mejorar la app (0 anuncios, 0 PII), actualización legal y landing page con planes Fami Gratis / Pro."
+              "changelog": "v${VERSION_NAME} (Build ${VERSION_CODE}): Onboarding rápido en 2 pasos, acceso ágil con Credential Manager sin PIN obligatorio, identidad segura por UID, modo offline real multi-moneda + USDT, idiomas Español e Inglés completos y build preparado para Google Play Store."
           }
           with open("fami-version.json", "w", encoding="utf-8") as f:
               json.dump(data, f, indent=2, ensure_ascii=False)

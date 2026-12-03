@@ -11,6 +11,13 @@ data class TransactionItem(
     val category: String = ""
 )
 
+@Immutable
+data class HouseholdConfig(
+    val countryCode: String = "VE",
+    val primaryCurrency: String = "VES",
+    val secondaryCurrency: String = "USD"
+)
+
 @Stable
 data class Transaction(
     var id: String = "",
@@ -19,6 +26,7 @@ data class Transaction(
     val description: String = "",
     val date: Long = 0L,
     val registeredBy: String = "",
+    val registeredByUid: String = "",
     @get:PropertyName("isRecurring") @set:PropertyName("isRecurring")
     var isRecurring: Boolean = false,
     val currency: String = "USD",
@@ -49,11 +57,13 @@ data class Chore(
     var id: String = "",
     val title: String = "",
     val assignedTo: String = "",
+    val assignedToUid: String = "",
     @get:PropertyName("isCompleted") @set:PropertyName("isCompleted")
     var isCompleted: Boolean = false,
     val createdDate: Long = 0L,
     val completedDate: Long? = null,
     val createdBy: String = "",
+    val createdByUid: String = "",
     val description: String = "",
     val priority: String = "Medio",
     val category: String = "General",
@@ -69,6 +79,7 @@ data class ShoppingItem(
     var isBought: Boolean = false,
     val quantity: String = "1",
     val addedBy: String = "",
+    val addedByUid: String = "",
     val dateAdded: Long = 0L,
     @get:PropertyName("isPrivate") @set:PropertyName("isPrivate")
     var isPrivate: Boolean = false,
@@ -89,7 +100,8 @@ data class UserProfile(
     var name: String = "",
     val colorHex: String = "",
     val avatarId: String = "",
-    val role: String = ""
+    val role: String = "",
+    val uid: String = ""
 )
 
 @Stable
@@ -100,7 +112,8 @@ data class Wallet(
     val balance: Double = 0.0,
     @get:PropertyName("isLocal") @set:PropertyName("isLocal")
     var isLocal: Boolean = true,
-    val ownerName: String = ""
+    val ownerName: String = "",
+    val ownerUid: String = ""
 )
 
 @Stable
@@ -117,6 +130,7 @@ data class Goal(
     val savedAmount: Double = 0.0,
     val currency: String = "",
     val createdBy: String = "",
+    val createdByUid: String = "",
     val createdDate: Long = 0L,
     @get:PropertyName("isCompleted") @set:PropertyName("isCompleted")
     var isCompleted: Boolean = false,
@@ -137,6 +151,7 @@ data class Note(
     val title: String = "",
     val content: String = "",
     val createdBy: String = "",
+    val createdByUid: String = "",
     val createdDate: Long = 0L,
     @get:PropertyName("isCompleted") @set:PropertyName("isCompleted")
     var isCompleted: Boolean = false,
@@ -160,7 +175,7 @@ data class RecurringPayment(
     val dueDay: Int = 5,
     val iconEmoji: String = "⚡",
     val createdBy: String = "",
+    val createdByUid: String = "",
     val paidMonths: Map<String, Boolean> = emptyMap(),
     val paidTransactionIds: Map<String, String> = emptyMap()
 )
-

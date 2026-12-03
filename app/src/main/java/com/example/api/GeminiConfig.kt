@@ -16,15 +16,13 @@ import java.util.concurrent.TimeUnit
 /**
  * Secure Gemini API Configuration & Cloud Function Proxy Resolver.
  *
- * Security Layered Architecture:
- * 1. Cloud Proxy First (Zero API Key on Device): If a Firebase Cloud Function proxy URL is configured
- *    (or resolved from `/secure_config/gemini_proxy_url`), requests are sent authenticated with the
- *    user's Firebase ID Token (`Authorization: Bearer <idToken>`) so the Gemini API key stays on the server.
- * 2. Authenticated RTDB Vault (`/secure_config/gemini_api_key`): Readable ONLY by authenticated
- *    Firebase users (`auth != null` in `database.rules.json`), cached in memory with TTL and never
- *    hardcoded in the APK source code.
- * 3. Custom User/Family Key & BuildConfig `.env` fallback: Supports personal user-configured keys
- *    (decrypted via `LocalCryptoBox`) or local developer `.env` `GEMINI_API_KEY` via `BuildConfig`.
+ * Security Architecture (v4.0.0):
+ * 1. Cloud Proxy First (Zero API Key on Device): Requests go authenticated with the user's Firebase
+ *    ID Token (`Authorization: Bearer <idToken>`) to the Cloud Function `geminiGenerate`, which enforces
+ *    monthly per-UID quotas and keeps the server Gemini API key strictly in Google Secret Manager.
+ * 2. Optional User/Family Custom Key: Users who explicitly configure their own Gemini API key
+ *    in Settings bypass shared quotas using local Keystore AES-256-GCM storage.
+ * 3. Developer `.env` BuildConfig fallback (empty in production APKs).
  */
 object GeminiConfig {
     private const val DEFAULT_CLOUD_PROXY_URL =
@@ -32,8 +30,8 @@ object GeminiConfig {
 
     private const val CACHE_TTL_MS = 15 * 60 * 1000L
 
-    @Volatile
-    private var cachedRemoteKey: String? = null
+    class AiQuotaReachedException(val limit: Int = 300, val month: String = "") :
+        Exception("AI_QUOTA_REACHED")
 
     @Volatile
     private var cachedProxyUrl: String? = null
@@ -79,27 +77,16 @@ object GeminiConfig {
         return decodeIfEncoded(customUserKey).isNotBlank()
     }
 
-    /**
-     * Synchronously returns currently available local/cached keys without blocking.
-     * Prefer [resolveApiKeysSuspend] inside suspend functions so authenticated remote config is loaded.
-     */
     fun getApiKeys(customUserKey: String? = null): List<String> {
         val keys = LinkedHashSet<String>()
         if (!customUserKey.isNullOrBlank()) {
             val cleanCustom = decodeIfEncoded(customUserKey)
             if (cleanCustom.isNotBlank()) keys.add(cleanCustom)
         }
-        cachedRemoteKey?.takeIf { it.isNotBlank() }?.let { keys.add(it) }
         getBuildConfigKey().takeIf { it.isNotBlank() }?.let { keys.add(it) }
         return keys.toList()
     }
 
-    /**
-     * Resolves API keys from:
-     * 1) User/Family custom key (decrypted if encrypted)
-     * 2) Authenticated Firebase RTDB `/secure_config/gemini_api_key` (or `/config/gemini_api_key`)
-     * 3) Local developer `.env` `BuildConfig.GEMINI_API_KEY`
-     */
     suspend fun resolveApiKeysSuspend(customUserKey: String? = null): List<String> {
         refreshRemoteConfigIfNeeded()
         return getApiKeys(customUserKey)
@@ -107,7 +94,7 @@ object GeminiConfig {
 
     suspend fun refreshRemoteConfigIfNeeded(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && cachedRemoteKey != null && (now - lastRemoteFetchMs) < CACHE_TTL_MS) {
+        if (!force && cachedProxyUrl != null && (now - lastRemoteFetchMs) < CACHE_TTL_MS) {
             return
         }
         val currentUser = FirebaseAuth.getInstance().currentUser ?: return
@@ -115,36 +102,18 @@ object GeminiConfig {
 
         val dbRef = FirebaseDatabase.getInstance().reference
         runCatching {
-            val snap = dbRef.child("secure_config").get().await()
-            val remoteKeyRaw = snap.child("gemini_api_key").getValue(String::class.java).orEmpty()
-            val proxyUrlRaw = snap.child("gemini_proxy_url").getValue(String::class.java).orEmpty()
-            val decodedKey = decodeIfEncoded(remoteKeyRaw)
-            if (decodedKey.isNotBlank()) {
-                cachedRemoteKey = decodedKey
-            }
+            val proxyUrlRaw = dbRef.child("config").child("gemini_proxy_url")
+                .get().await().getValue(String::class.java).orEmpty()
             if (proxyUrlRaw.startsWith("https://")) {
                 cachedProxyUrl = proxyUrlRaw.trim()
             }
             lastRemoteFetchMs = now
         }
-
-        if (cachedRemoteKey.isNullOrBlank()) {
-            runCatching {
-                val legacyKeyRaw = dbRef.child("config").child("gemini_api_key")
-                    .get().await().getValue(String::class.java).orEmpty()
-                val decodedLegacy = decodeIfEncoded(legacyKeyRaw)
-                if (decodedLegacy.isNotBlank()) {
-                    cachedRemoteKey = decodedLegacy
-                    lastRemoteFetchMs = now
-                }
-            }
-        }
     }
 
     /**
-     * Calls the authenticated Firebase Cloud Function `geminiGenerate` with the user's Firebase ID token
-     * so the Gemini API key never needs to leave the backend.
-     * Returns null if the proxy is unreachable or not yet deployed, allowing seamless fallback.
+     * Calls the authenticated Firebase Cloud Function `geminiGenerate` with the user's Firebase ID token.
+     * Throws [AiQuotaReachedException] if the server enforces monthly quota limit (HTTP 429).
      */
     suspend fun executeViaAuthenticatedCloudProxy(
         model: String,
@@ -168,12 +137,21 @@ object GeminiConfig {
 
         return try {
             proxyHttpClient.newCall(request).execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
-                    response.body?.string()?.takeIf { it.isNotBlank() }
+                    respBody.takeIf { it.isNotBlank() }
+                } else if (response.code == 429 && respBody.contains("AI_QUOTA_REACHED")) {
+                    val json = runCatching { JSONObject(respBody) }.getOrNull()
+                    throw AiQuotaReachedException(
+                        limit = json?.optInt("limit", 300) ?: 300,
+                        month = json?.optString("month", "").orEmpty()
+                    )
                 } else {
                     null
                 }
             }
+        } catch (q: AiQuotaReachedException) {
+            throw q
         } catch (_: Exception) {
             null
         }

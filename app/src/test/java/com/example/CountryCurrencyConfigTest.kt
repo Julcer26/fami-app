@@ -46,4 +46,13 @@ class CountryCurrencyConfigTest {
         assertNull(CountryCurrencyConfig.convertCrossOrNull(100.0, "EUR", "VES", 0.0, 50.0))
         assertNull(CountryCurrencyConfig.convertCrossOrNull(100.0, "USD", "VES", 1.0, 0.0))
     }
+
+    @Test
+    fun availableCurrencies_includesUsdtAndConvertsCleanly() {
+        val hasUsdt = CountryCurrencyConfig.AVAILABLE_CURRENCIES.any { it.code == "USDT" }
+        org.junit.Assert.assertTrue("AVAILABLE_CURRENCIES should include USDT", hasUsdt)
+        assertEquals("USDT", CountryCurrencyConfig.normalizeCurrencyCode("usdt"))
+        val usdtToVes = CountryCurrencyConfig.convertCrossOrNull(10.0, "USDT", "VES", 1.0, 50.0)
+        assertEquals(500.0, usdtToVes!!, 0.001)
+    }
 }

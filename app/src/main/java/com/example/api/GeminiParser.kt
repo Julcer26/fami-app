@@ -28,11 +28,9 @@ data class ParsedReceipt(
 object GeminiParser {
     private const val TAG = "GeminiParser"
 
-    // Ordered by speed & availability on the active gateway
+    // Pinned GA Gemini models
     private val MODELS = listOf(
-        "gemini-3.5-flash-lite",
-        "gemini-flash-lite-latest",
-        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
         "gemini-2.5-flash"
     )
 
@@ -145,6 +143,8 @@ object GeminiParser {
                     if (!proxyResp.isNullOrEmpty()) {
                         return@withContext proxyResp
                     }
+                } catch (q: GeminiConfig.AiQuotaReachedException) {
+                    throw q
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (_: Exception) {
@@ -208,31 +208,70 @@ object GeminiParser {
         userInput: String,
         user: String,
         availableCategories: List<String>,
-        customUserKey: String? = null
+        customUserKey: String? = null,
+        appLanguage: String = "es",
+        countryCode: String = "VE",
+        primaryCurrency: String = "VES",
+        secondaryCurrency: String = "USD"
     ): Triple<Transaction?, String?, String> = withContext(Dispatchers.IO) {
-        val validCats = availableCategories.ifEmpty { listOf("Alimentos", "Servicios", "Transporte", "Hogar", "Otros") }
+        val isEn = appLanguage.trim().lowercase().startsWith("en")
+        val validCats = availableCategories.ifEmpty {
+            if (isEn) listOf("Food", "Utilities", "Transport", "Home", "Other")
+            else listOf("Alimentos", "Servicios", "Transporte", "Hogar", "Otros")
+        }
         val categoriesStr = validCats.joinToString { "\"$it\"" }
-        val systemInstruction = """
-            Eres un asistente de finanzas familiares en español para un hogar colaborativo.
-            Tu única tarea es analizar la frase del usuario que describe un gasto, compra, pago o ingreso y extraer los datos en un objeto JSON estricto (NUNCA devuelvas un array, devuelve siempre un único objeto JSON {...}).
-            Clasifica el gasto en UNA de las siguientes categorías válidas: [ $categoriesStr ]. Selecciona la que mejor corresponda.
-            
+        val defaultCurrency = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(primaryCurrency)
+            .takeIf { it != "NONE" } ?: "USD"
+        val secCurr = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(secondaryCurrency)
+        val currencyHints = listOfNotNull(defaultCurrency, secCurr.takeIf { it != "NONE" }, "USD", "EUR", "USDT").distinct().joinToString(", ")
+
+        val systemInstruction = if (isEn) {
+            """
+            You are a personal & family finance assistant in English (user country: $countryCode).
+            Analyze the user's text describing an expense, purchase, payment or income and extract structured data as a SINGLE strict JSON object (NEVER return an array, always {...}).
+            Classify it into ONE of these valid categories: [ $categoriesStr ].
+
+            Currency detection:
+            - Active currencies for this user: $currencyHints.
+            - Recognize explicit symbols/words ($/USD, €/EUR, USDT/Tether, Bs/VES, COP, MXN, ARS, CLP, PEN, BRL, GBP, etc.).
+            - If no currency is mentioned explicitly, default to "$defaultCurrency".
+            - If the text describes receiving income, salary, refund or deposit, set "isIncome": true (default false).
+
+            Required JSON structure:
+            {
+              "amount": 45.0,
+              "currency": "$defaultCurrency",
+              "category": "${validCats.first()}",
+              "description": "Short clear description in English",
+              "isIncome": false,
+              "date": null
+            }
+            If there is no numeric amount, return: { "error": "Please include the amount (e.g. Spent $25 on groceries)" }
+            """.trimIndent()
+        } else {
+            """
+            Eres un asistente de finanzas familiares y personales (país del usuario: $countryCode).
+            Analiza la frase del usuario que describe un gasto, compra, pago o ingreso y extrae los datos en un ÚNICO objeto JSON estricto (NUNCA devuelvas un array, devuelve siempre {...}).
+            Clasifica el movimiento en UNA de estas categorías válidas: [ $categoriesStr ].
+
             Detecta la moneda:
-            - Si el texto menciona "bs", "bs.", "bolivares", "bolívares", "bov", "ves" o similares, el campo "currency" debe ser "VES" y "amount" el valor en Bolívares.
-            - De lo contrario, por defecto "currency" es "USD".
-            - Si el usuario indica que recibió un ingreso, cobro, sueldo o abono, incluye "isIncome": true (por defecto false).
-            
+            - Monedas configuradas del usuario: $currencyHints.
+            - Reconoce cualquier divisa explícita (bs/bolívares->VES, $/USD, €/EUR, USDT, COP, MXN, ARS, CLP, PEN, BRL, DOP, CRC, GBP, etc.).
+            - Si no se menciona explícitamente otra moneda, usa "$defaultCurrency" por defecto.
+            - Si indica un ingreso, sueldo, pago recibido o abono, incluye "isIncome": true (por defecto false).
+
             Estructura JSON obligatoria (un único objeto JSON):
             {
               "amount": 45.0,
-              "currency": "USD",
+              "currency": "$defaultCurrency",
               "category": "${validCats.first()}",
               "description": "Descripción breve en español",
               "isIncome": false,
               "date": null
             }
             Si la frase no tiene ningún monto numérico, devuelve: { "error": "Por favor incluye el monto del gasto (ej: Gasté 25$ en supermercado)" }
-        """.trimIndent()
+            """.trimIndent()
+        }
 
         val jsonRequest = JSONObject().apply {
             put("contents", JSONArray().apply {
@@ -254,12 +293,21 @@ object GeminiParser {
             })
         }
 
-        val rawResponse = executeGeminiRequest(jsonRequest, customUserKey)
-            ?: return@withContext Triple(
+        val rawResponse = try {
+            executeGeminiRequest(jsonRequest, customUserKey)
+        } catch (q: GeminiConfig.AiQuotaReachedException) {
+            return@withContext Triple(
                 null,
-                "El servicio de IA está ocupado temporalmente. Intenta de nuevo en unos segundos.",
+                if (isEn) "Monthly free AI quota reached (${q.limit} calls). You can keep logging manually or add a personal API key in Settings."
+                else "Alcanzaste el límite mensual gratuito de IA (${q.limit} consultas). Puedes seguir anotando manualmente o usar tu clave en Ajustes.",
                 ""
             )
+        } ?: return@withContext Triple(
+            null,
+            if (isEn) "AI service is temporarily busy. Please try again in a few seconds."
+            else "El servicio de IA está ocupado temporalmente. Intenta de nuevo en unos segundos.",
+            ""
+        )
 
         try {
             val resultJson = extractResultJsonObject(rawResponse)
@@ -317,8 +365,13 @@ object GeminiParser {
         bitmap: Bitmap,
         user: String,
         availableCategories: List<String>,
-        customUserKey: String? = null
+        customUserKey: String? = null,
+        appLanguage: String = "es",
+        countryCode: String = "VE",
+        primaryCurrency: String = "VES",
+        secondaryCurrency: String = "USD"
     ): Triple<ParsedReceipt?, String?, String> = withContext(Dispatchers.IO) {
+        val isEn = appLanguage.trim().lowercase().startsWith("en")
         val base64Image = try {
             val scaled = scaleBitmapForReceipt(bitmap)
             val outputStream = java.io.ByteArrayOutputStream()
@@ -328,33 +381,71 @@ object GeminiParser {
             throw ce
         } catch (e: Exception) {
             Log.e(TAG, "Error encoding image", e)
-            return@withContext Triple(null, "No se pudo procesar la foto del recibo", "")
+            return@withContext Triple(null, if (isEn) "Could not process receipt photo" else "No se pudo procesar la foto del recibo", "")
         }
 
-        val validCats = availableCategories.ifEmpty { listOf("Alimentos", "Servicios", "Transporte", "Hogar", "Otros") }
+        val validCats = availableCategories.ifEmpty {
+            if (isEn) listOf("Food", "Utilities", "Transport", "Home", "Other")
+            else listOf("Alimentos", "Servicios", "Transporte", "Hogar", "Otros")
+        }
         val categoriesStr = validCats.joinToString { "\"$it\"" }
-        val systemInstruction = """
-            Eres un extractor ultra-preciso de recibos, facturas y comprobantes de pago en español para un hogar colaborativo.
-            Analiza la imagen proporcionada y extrae los datos en un ÚNICO objeto JSON estricto (NUNCA devuelvas un array JSON, devuelve siempre un objeto {...}):
+        val defaultCurrency = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(primaryCurrency)
+            .takeIf { it != "NONE" } ?: "USD"
+        val taxRule = if (countryCode.equals("VE", ignoreCase = true)) {
+            if (isEn)
+                "- TAX RULE (VE): Do NOT list IVA/IGTF as standalone lines; if an item is taxed at 16% VAT without tax included, adjust it by 1.16, otherwise keep final total accurate."
+            else
+                "- REGLA DE IVA / IMPUESTOS (VE): NO incluyas IVA/IGTF como líneas separadas; para productos gravados sin impuesto sumado usa precio final con IVA (16%), y para exentos mantén su precio exacto."
+        } else {
+            if (isEn)
+                "- TAX RULE: Do NOT list sales tax/VAT as separate items; align item prices with their final receipt amounts so the sum matches the total paid."
+            else
+                "- REGLA DE IMPUESTOS: NO incluyas IVA/impuestos como líneas separadas; refleja los montos finales por ítem según la factura del país ($countryCode)."
+        }
+
+        val systemInstruction = if (isEn) {
+            """
+            You are an ultra-accurate receipt, invoice and bank transfer screenshot extractor (user country: $countryCode).
+            Analyze the image and return a SINGLE strict JSON object (NEVER an array):
+            - "amount": Final total paid (Double).
+            - "currency": 3-4 letter ISO/crypto code detected on the receipt (USD, EUR, VES, COP, MXN, ARS, CLP, PEN, BRL, USDT, GBP, etc.). Default to "$defaultCurrency" if ambiguous.
+            - "category": One category from [ $categoriesStr ].
+            - "description": Store name, bank or general concept in English.
+            - "date": "YYYY-MM-DD" or null.
+            - "items": Line-item breakdown (if visible).
+              $taxRule
+              Each item has: "name", "amount" (Double), "category" from [ $categoriesStr ].
+
+            Required JSON structure:
+            {
+              "amount": 0.0,
+              "currency": "$defaultCurrency",
+              "category": "${validCats.first()}",
+              "description": "Store or concept",
+              "date": null,
+              "items": [
+                { "name": "Item", "amount": 0.0, "category": "${validCats.first()}" }
+              ]
+            }
+            If no readable receipt or amount is present, return: { "error": "No readable receipt or amount detected in the image" }
+            """.trimIndent()
+        } else {
+            """
+            Eres un extractor ultra-preciso de recibos, facturas y comprobantes de pago (país del usuario: $countryCode).
+            Analiza la imagen proporcionada y extrae los datos en un ÚNICO objeto JSON estricto (NUNCA devuelvas un array JSON):
             - "amount": Monto total final pagado (Double).
-            - "currency": "USD" o "VES". Si menciona Bolívares/Bs/Bs.S/Bs.D o precios típicos en bolívares es "VES". Si menciona $/USD/Dólares es "USD".
+            - "currency": Código de moneda real de la factura o comprobante (VES, USD, EUR, USDT, COP, MXN, ARS, CLP, PEN, BRL, DOP, CRC, GBP, etc.). Si es ambiguo usa "$defaultCurrency".
             - "category": Clasifica el gasto en una categoría de: [ $categoriesStr ].
-            - "description": Nombre del comercio, tienda, banco o concepto general (ej. "Supermercado", "Farmatodo", "Pago Móvil").
+            - "description": Nombre del comercio, tienda, banco o concepto general (ej. "Supermercado", "Pago Móvil", "Zelle").
             - "date": "YYYY-MM-DD" o null.
             - "items": Lista desglosada con los productos comprados (si aparecen en la imagen).
-              REGLA DE IVA / IMPUESTOS:
-              - NO incluyas IVA, IGTF o impuestos como líneas separadas.
-              - Para productos gravados con IVA (16%), calcula su precio final multiplicando por 1.16.
-              - Para productos exentos, mantén su precio exacto.
-              Cada ítem contiene:
-                * "name": Nombre del producto
-                * "amount": Precio final con IVA incluido (Double)
-                * "category": Categoría sugerida de [ $categoriesStr ]
+              $taxRule
+              Cada ítem contiene: "name", "amount" (Double), "category" de [ $categoriesStr ].
 
             Estructura JSON obligatoria (un único objeto JSON):
             {
               "amount": 0.0,
-              "currency": "USD",
+              "currency": "$defaultCurrency",
               "category": "${validCats.first()}",
               "description": "Nombre tienda o concepto",
               "date": null,
@@ -363,7 +454,8 @@ object GeminiParser {
               ]
             }
             Si la imagen no contiene ningún recibo, factura ni monto legible, devuelve: { "error": "No se pudo identificar un recibo o monto legible en la imagen" }
-        """.trimIndent()
+            """.trimIndent()
+        }
 
         val jsonRequest = JSONObject().apply {
             put("contents", JSONArray().apply {
@@ -376,7 +468,11 @@ object GeminiParser {
                             })
                         })
                         put(JSONObject().apply {
-                            put("text", "Lee esta factura o comprobante y devuelve únicamente el objeto JSON con el total, moneda, comercio, fecha e ítems.")
+                            put(
+                                "text",
+                                if (isEn) "Read this receipt or payment screenshot and return strictly the JSON object with total, currency, merchant, date and items."
+                                else "Lee esta factura o comprobante y devuelve únicamente el objeto JSON con el total, moneda, comercio, fecha e ítems."
+                            )
                         })
                     })
                 })
@@ -393,12 +489,21 @@ object GeminiParser {
             })
         }
 
-        val rawResponse = executeGeminiRequest(jsonRequest, customUserKey)
-            ?: return@withContext Triple(
+        val rawResponse = try {
+            executeGeminiRequest(jsonRequest, customUserKey)
+        } catch (q: GeminiConfig.AiQuotaReachedException) {
+            return@withContext Triple(
                 null,
-                "El lector de facturas con IA está ocupado temporalmente. Intenta de nuevo en unos segundos.",
+                if (isEn) "Monthly free AI quota reached (${q.limit} calls). You can keep logging manually or add your key in Settings."
+                else "Alcanzaste el límite mensual gratuito de IA (${q.limit} consultas). Puedes seguir anotando manualmente o configurar tu clave en Ajustes.",
                 ""
             )
+        } ?: return@withContext Triple(
+            null,
+            if (isEn) "AI receipt reader is temporarily busy. Please try again in a few seconds."
+            else "El lector de facturas con IA está ocupado temporalmente. Intenta de nuevo en unos segundos.",
+            ""
+        )
 
         try {
             val resultJson = extractResultJsonObject(rawResponse)
@@ -478,11 +583,12 @@ object GeminiParser {
 
     internal fun resolveSupportedCurrency(rawCurrency: String): String {
         val clean = rawCurrency.uppercase().trim()
+        if (clean.contains("USDT") || clean.contains("TETHER")) return "USDT"
         if (clean.contains("BS") || clean.contains("VES") || clean.contains("BOL")) return "VES"
         if (clean.contains("EUR") || clean.contains("€")) return "EUR"
         val normalized = com.example.currency.CountryCurrencyConfig.normalizeCurrencyCode(clean)
         val supportedCodes = com.example.currency.CountryCurrencyConfig.SUPPORTED_COUNTRIES.map { it.localCurrency.uppercase() }.toSet() +
-            setOf("USD", "VES", "EUR", "COP", "MXN", "ARS", "CLP", "PEN", "BRL", "UYU", "PYG", "BOB", "CRC", "DOP", "GTQ", "HNL", "NIO", "PAB", "GBP", "CAD")
+            setOf("USD", "USDT", "VES", "EUR", "COP", "MXN", "ARS", "CLP", "PEN", "BRL", "UYU", "PYG", "BOB", "CRC", "DOP", "GTQ", "HNL", "NIO", "PAB", "GBP", "CAD")
         return if (normalized in supportedCodes) normalized else "USD"
     }
 }

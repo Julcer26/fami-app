@@ -121,9 +121,10 @@ class FamilyRepository {
         })
     }
 
-    inline fun <reified T> observeList(childNode: String): Flow<List<T>> = _familyId.flatMapLatest { fid ->
+    inline fun <reified T> observeList(childNode: String, limitLast: Int? = null): Flow<List<T>> = _familyId.flatMapLatest { fid ->
         if (fid == null) return@flatMapLatest flowOf(emptyList())
-        val ref = db.child("families").child(fid).child(childNode)
+        val baseRef = db.child("families").child(fid).child(childNode)
+        val query = if (limitLast != null && limitLast > 0) baseRef.limitToLast(limitLast) else baseRef
         callbackFlow {
             val listener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
@@ -165,8 +166,8 @@ class FamilyRepository {
                     close(error.toException())
                 }
             }
-            ref.addValueEventListener(listener)
-            awaitClose { ref.removeEventListener(listener) }
+            query.addValueEventListener(listener)
+            awaitClose { query.removeEventListener(listener) }
         }
     }
 
@@ -176,7 +177,7 @@ class FamilyRepository {
     val allShoppingItems: Flow<List<ShoppingItem>> = observeList("shopping_items")
     val allProfiles: Flow<List<UserProfile>> = observeList("user_profiles")
     val allSettings: Flow<List<AppSetting>> = observeList("app_settings")
-    val allLogs: Flow<List<ActivityLog>> = observeList("activity_logs")
+    val allLogs: Flow<List<ActivityLog>> = observeList("activity_logs", limitLast = 120)
     val allGoals: Flow<List<Goal>> = observeList("goals")
     val allNotes: Flow<List<Note>> = observeList("notes")
     val allWallets: Flow<List<Wallet>> = observeList("wallets")
@@ -360,23 +361,27 @@ class FamilyRepository {
         fallbackRate: Double = 0.0
     ): Double {
         val clean = CountryCurrencyConfig.normalizeCurrencyCode(currency)
-        if (clean == "USD") return 1.0
+        if (clean == "USD" || clean == "USDT") return 1.0
         if (clean == "VES") {
             val historicRate = BcvExchangeRateService.fetchRateForDate(date)
             if (historicRate > 0.0) return historicRate
-            val cached = BcvExchangeRateService.getCachedRate("VES")
-            if (cached != null && cached > 0.0) return cached
+            val bestCached = BcvExchangeRateService.getBestAvailableRate("VES")
+            if (bestCached != null && bestCached > 0.0) return bestCached
+            val savedPerCurr = getSettingValueByKey("rate_VES")?.toDoubleOrNull() ?: 0.0
+            if (savedPerCurr > 0.0) return savedPerCurr
             val savedRate = getSettingValueByKey("bcv_rate")?.toDoubleOrNull() ?: 0.0
             if (savedRate > 0.0) return savedRate
             if (fallbackRate > 0.0) return fallbackRate
-            throw IllegalStateException("No se pudo obtener la tasa de cambio BCV para VES. Verifica tu conexión.")
+            throw IllegalStateException("No se pudo obtener la tasa BCV para VES. Conéctate una vez para guardarla offline.")
         }
         val fetched = BcvExchangeRateService.fetchUsdToCurrencyRate(clean)
         if (fetched > 0.0) return fetched
-        val cached = BcvExchangeRateService.getCachedRate(clean)
-        if (cached != null && cached > 0.0) return cached
+        val bestCached = BcvExchangeRateService.getBestAvailableRate(clean)
+        if (bestCached != null && bestCached > 0.0) return bestCached
+        val savedCloud = getSettingValueByKey("rate_$clean")?.toDoubleOrNull() ?: 0.0
+        if (savedCloud > 0.0) return savedCloud
         if (fallbackRate > 0.0) return fallbackRate
-        throw IllegalStateException("No se pudo obtener la tasa de cambio para $clean. Verifica tu conexión.")
+        throw IllegalStateException("No se pudo obtener la tasa de cambio para $clean. Conéctate una vez para guardarla offline.")
     }
 
     private suspend fun preResolveWalletConversionRate(walletId: String, txCurrency: String): Double {
@@ -619,16 +624,16 @@ class FamilyRepository {
 
     suspend fun insertProfile(profile: UserProfile, creator: String) {
         val profilesRef = getFamilyRef("user_profiles") ?: return
-        val key = safeFirebaseKey(profile.name)
+        val key = profile.uid.trim().takeIf { it.isNotBlank() } ?: safeFirebaseKey(profile.name)
         if (key.isNotEmpty()) {
             profilesRef.child(key).setValue(profile).await()
-            insertLog(ActivityLog(tag = "CONFIGURACIÓN", message = "${creator} creó un nuevo perfil de convivencia: '${profile.name}'", user = creator))
+            insertLog(ActivityLog(tag = "CONFIGURACIÓN", message = "${creator} actualizó el perfil '${profile.name}'", user = creator))
         }
     }
 
     suspend fun deleteProfile(profile: UserProfile, user: String) {
         val profilesRef = getFamilyRef("user_profiles") ?: return
-        val key = safeFirebaseKey(profile.name)
+        val key = profile.uid.trim().takeIf { it.isNotBlank() } ?: safeFirebaseKey(profile.name)
         if (key.isNotEmpty()) {
             profilesRef.child(key).removeValue().await()
             insertLog(ActivityLog(tag = "CONFIGURACIÓN", message = "${user} eliminó el perfil: '${profile.name}'", user = user))
@@ -645,10 +650,10 @@ class FamilyRepository {
                 value
             }
             settingsRef.child(safeKey).setValue(AppSetting(safeKey, storedValue)).await()
-            if (safeKey == "bcv_rate") {
-                insertLog(ActivityLog(tag = "FINANZAS", message = "${user} actualizó la tasa de cambio oficial del BCV a: ${value} Bs/$", user = user))
+            if (safeKey == "bcv_rate" || safeKey.startsWith("rate_")) {
+                insertLog(ActivityLog(tag = "FINANZAS", message = "${user} actualizó tasa oficial ($safeKey): $value", user = user))
             } else if (safeKey == "total_limit_usd") {
-                insertLog(ActivityLog(tag = "FINANZAS", message = "${user} reestableció el límite presupuestario mensual global a: $${value} USD", user = user))
+                insertLog(ActivityLog(tag = "FINANZAS", message = "${user} actualizó el límite mensual global: $$value USD", user = user))
             }
         }
     }
@@ -656,18 +661,23 @@ class FamilyRepository {
     suspend fun updateBcvRateFromLiveApi(user: String): Double {
         val liveRate = BcvExchangeRateService.fetchOfficialRate()
         if (liveRate > 0.0) {
-            insertSetting("bcv_rate", String.format(java.util.Locale.US, "%.2f", liveRate), "Sistema")
-            insertLog(ActivityLog(tag = "SISTEMA", message = "Sincronizada tasa real oficial de BCV automáticamente de internet: ${String.format(java.util.Locale.US, "%.2f", liveRate)} Bs", user = "Sistema"))
+            val formatted = String.format(java.util.Locale.US, "%.2f", liveRate)
+            insertSetting("rate_VES", formatted, "Sistema")
+            insertSetting("bcv_rate", formatted, "Sistema")
             return liveRate
         }
         return 0.0
     }
 
     suspend fun updateRateForCountry(countryCode: String, currency: String, user: String): Double {
-        val liveRate = BcvExchangeRateService.fetchOfficialRateForCountry(countryCode, currency)
+        val cleanCurr = CountryCurrencyConfig.normalizeCurrencyCode(currency)
+        val liveRate = BcvExchangeRateService.fetchOfficialRateForCountry(countryCode, cleanCurr)
         if (liveRate > 0.0) {
-            insertSetting("bcv_rate", String.format(java.util.Locale.US, "%.2f", liveRate), "Sistema Fami")
-            insertLog(ActivityLog(tag = "SISTEMA", message = "Sincronizada tasa oficial para $countryCode ($currency): ${String.format(java.util.Locale.US, "%.2f", liveRate)}", user = "Sistema Fami"))
+            val formatted = String.format(java.util.Locale.US, "%.2f", liveRate)
+            insertSetting("rate_$cleanCurr", formatted, "Sistema Fami")
+            if (cleanCurr == "VES") {
+                insertSetting("bcv_rate", formatted, "Sistema Fami")
+            }
             return liveRate
         }
         return 0.0
@@ -1125,6 +1135,95 @@ class FamilyRepository {
         return null
     }
 
+    data class ServerJoinResult(
+        val valid: Boolean,
+        val joined: Boolean,
+        val familyName: String = "",
+        val errorCode: String = "",
+        val serviceUnavailable: Boolean = false
+    )
+
+    suspend fun callJoinFamilyFunction(
+        familyCode: String,
+        userName: String = "",
+        validateOnly: Boolean = false,
+        leavePreviousFamily: Boolean = false
+    ): ServerJoinResult = withContext(Dispatchers.IO) {
+        val user = FirebaseAuth.getInstance().currentUser
+            ?: return@withContext ServerJoinResult(valid = false, joined = false, errorCode = "UNAUTHENTICATED", serviceUnavailable = true)
+        val idToken = runCatching { user.getIdToken(false).await()?.token }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return@withContext ServerJoinResult(valid = false, joined = false, errorCode = "UNAUTHENTICATED", serviceUnavailable = true)
+
+        val url = "https://us-central1-hogar-finanzas-2026.cloudfunctions.net/joinFamilyByCode"
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val payload = org.json.JSONObject().apply {
+            put("familyCode", familyCode)
+            put("userName", userName)
+            put("action", if (validateOnly) "validate_only" else "join")
+            put("leavePreviousFamily", leavePreviousFamily)
+        }.toString()
+        val mediaType = with(okhttp3.MediaType.Companion) { "application/json; charset=utf-8".toMediaType() }
+        val body = with(okhttp3.RequestBody.Companion) { payload.toRequestBody(mediaType) }
+        val req = okhttp3.Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $idToken")
+            .post(body)
+            .build()
+
+        return@withContext try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = runCatching { org.json.JSONObject(raw) }.getOrNull()
+                val err = json?.optString("error", "").orEmpty()
+                when {
+                    resp.isSuccessful -> ServerJoinResult(
+                        valid = json?.optBoolean("valid", true) ?: true,
+                        joined = !validateOnly && (json?.optBoolean("ok", true) ?: true),
+                        familyName = json?.optString("familyName", "").orEmpty()
+                    )
+                    err == "FAMILY_NOT_FOUND" || err == "INVALID_FAMILY_CODE" -> ServerJoinResult(
+                        valid = false,
+                        joined = false,
+                        errorCode = err
+                    )
+                    else -> ServerJoinResult(
+                        valid = false,
+                        joined = false,
+                        errorCode = err.ifBlank { "HTTP_${resp.code}" },
+                        serviceUnavailable = true
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            ServerJoinResult(valid = false, joined = false, serviceUnavailable = true)
+        }
+    }
+
+    suspend fun leaveFamilyViaServer(familyId: String) = withContext(Dispatchers.IO) {
+        val user = FirebaseAuth.getInstance().currentUser ?: return@withContext
+        val idToken = runCatching { user.getIdToken(false).await()?.token }.getOrNull() ?: return@withContext
+        val url = "https://us-central1-hogar-finanzas-2026.cloudfunctions.net/leaveFamily"
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val payload = org.json.JSONObject().apply { put("familyId", familyId) }.toString()
+        val mediaType = with(okhttp3.MediaType.Companion) { "application/json; charset=utf-8".toMediaType() }
+        val body = with(okhttp3.RequestBody.Companion) { payload.toRequestBody(mediaType) }
+        val req = okhttp3.Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $idToken")
+            .post(body)
+            .build()
+        runCatching { client.newCall(req).execute().close() }
+    }
+
     suspend fun verifyJoinedFamilyHasExistingData(familyId: String, joiningUid: String): Boolean {
         val famRef = db.child("families").child(familyId)
         val membersSnap = famRef.child("members").get().await()
@@ -1147,7 +1246,6 @@ class FamilyRepository {
 
         val hasSettings = settingsRef.limitToFirst(1).get().await().exists()
         if (!hasSettings) {
-            settingsRef.child("bcv_rate").setValue(AppSetting("bcv_rate", "36.85")).await()
             settingsRef.child("total_limit_usd").setValue(AppSetting("total_limit_usd", "1800.0")).await()
             settingsRef.child("is_dark_theme").setValue(AppSetting("is_dark_theme", "false")).await()
         }
@@ -1192,6 +1290,7 @@ class FamilyRepository {
 
             val metadata = StorageMetadata.Builder()
                 .setContentType("image/jpeg")
+                .setCustomMetadata("uploaderUid", uid)
                 .build()
 
             val storageRef = FirebaseStorage.getInstance().reference

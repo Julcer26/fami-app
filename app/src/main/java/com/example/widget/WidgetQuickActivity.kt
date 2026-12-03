@@ -131,7 +131,10 @@ private fun WidgetQuickOverlayScreen(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val primaryCurrency by viewModel.primaryCurrency.collectAsStateWithLifecycle()
+    val secondaryCurrency by viewModel.secondaryCurrency.collectAsStateWithLifecycle()
+    val countryCode by viewModel.countryCode.collectAsStateWithLifecycle()
     val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
+    val isEn = appLanguage.trim().lowercase().startsWith("en")
     val isRegisteringNlp by viewModel.isRegisteringNlp.collectAsStateWithLifecycle()
     val nlpError by viewModel.nlpError.collectAsStateWithLifecycle()
 
@@ -165,6 +168,7 @@ private fun WidgetQuickOverlayScreen(
             keyboardController?.hide()
             viewModel.registerFromNaturalLanguage(clean, selectedWalletId) { success, msg ->
                 if (success) {
+                    com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_WIDGET_TX_COMPLETED)
                     Toast.makeText(context, "✅ $msg", Toast.LENGTH_SHORT).show()
                     onFinishOverlay()
                 } else if (initialAction != FamiQuickWidgetProvider.ACTION_WRITE) {
@@ -183,12 +187,17 @@ private fun WidgetQuickOverlayScreen(
                 val availableCats = categories.map { it.categoryName }
                 val customKey = settings.find { it.key == "gemini_api_key" }?.value
                 val (parsedTx, errorStr, _) = GeminiParser.parseReceiptImage(
-                    bitmap,
-                    currentUser.ifBlank { "Usuario" },
-                    availableCats,
-                    customKey
+                    bitmap = bitmap,
+                    user = currentUser.ifBlank { if (isEn) "User" else "Usuario" },
+                    availableCategories = availableCats,
+                    customUserKey = customKey,
+                    appLanguage = appLanguage,
+                    countryCode = countryCode,
+                    primaryCurrency = primaryCurrency,
+                    secondaryCurrency = secondaryCurrency
                 )
                 if (parsedTx != null) {
+                    com.example.analytics.FamiUsageTracker.track(context, com.example.analytics.FamiUsageTracker.FEATURE_RECEIPT_SCAN_SUCCESS)
                     val tx = parsedTx.transaction
                     scannedAmount = tx.originalAmount.toString()
                     scannedDesc = tx.description
@@ -227,20 +236,16 @@ private fun WidgetQuickOverlayScreen(
     }
 
     val launchVoiceRecognizer = {
-        val speechLocale = when (appLanguage.lowercase()) {
-            "en" -> "en-US"
-            "pt" -> "pt-BR"
-            else -> "es-ES"
-        }
+        val speechLocale = com.example.ui.FamiStrings.speechLocaleFor(appLanguage)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocale)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Habla para anotar tu gasto o ingreso")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, if (isEn) "Speak to log your expense or income" else "Habla para anotar tu gasto o ingreso")
         }
         try {
             speechLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
-            Toast.makeText(context, "Dictado por voz no disponible en este dispositivo", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, if (isEn) "Voice dictation unavailable" else "Dictado por voz no disponible en este dispositivo", Toast.LENGTH_SHORT).show()
         }
     }
 

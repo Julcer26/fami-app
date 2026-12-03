@@ -13,16 +13,13 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,15 +28,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.R
+import com.example.analytics.FamiUsageTracker
 import com.example.api.BcvExchangeRateService
 import com.example.currency.CountryCurrencyConfig
 import com.example.currency.CountryInfo
@@ -49,14 +46,6 @@ import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
-
-private data class DraftWallet(
-    val id: String = UUID.randomUUID().toString().take(8),
-    val name: String,
-    val currency: String,
-    val balanceText: String,
-    val isLocal: Boolean
-)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -89,73 +78,47 @@ fun OnboardingScreen(
     ) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     val paper = FamiTheme.paper
 
+    var selectedLanguage by remember {
+        mutableStateOf(if (initialLanguage.trim().lowercase().startsWith("en")) "en" else "es")
+    }
+    val initialLocaleCountry = remember {
+        Locale.getDefault().country.takeIf { it.length == 2 }?.uppercase()
+    }
     var selectedCountry by remember {
-        mutableStateOf(CountryCurrencyConfig.getCountryByCode(initialCountryCode))
+        val codeToUse = initialCountryCode.takeIf { it.isNotBlank() }
+            ?: initialLocaleCountry
+            ?: "VE"
+        mutableStateOf(CountryCurrencyConfig.getCountryByCode(codeToUse))
     }
     var userManuallyPickedCountry by remember { mutableStateOf(false) }
-    var ipDetectionState by remember { mutableStateOf("loading") } // loading, detected, fallback
-    var selectedLanguage by remember { mutableStateOf(initialLanguage) }
     var selectedPrimaryCurrency by remember {
         mutableStateOf(initialPrimaryCurrency.ifBlank { selectedCountry.localCurrency })
     }
     var selectedSecondaryCurrency by remember {
-        mutableStateOf(initialSecondaryCurrency.ifBlank { "USD" })
+        mutableStateOf(
+            if (initialSecondaryCurrency.equals(selectedPrimaryCurrency, ignoreCase = true)) {
+                if (selectedPrimaryCurrency == "USD") "EUR" else "USD"
+            } else {
+                initialSecondaryCurrency.ifBlank { "USD" }
+            }
+        )
     }
 
-    // Gestión Familiar / Individual + Acción + Roles
     var managementMode by remember { mutableStateOf(initialManagementMode.ifBlank { "familiar" }) }
     var familyAction by remember { mutableStateOf(initialFamilyAction.ifBlank { "create" }) }
     var familyNameInput by remember { mutableStateOf(initialFamilyName) }
     var userAliasInput by remember { mutableStateOf(initialUserAlias) }
     var selectedRole by remember { mutableStateOf(initialFamilyRole.ifBlank { "Administrador" }) }
-    var customRoleInput by remember { mutableStateOf("") }
 
-    // Ingreso mensual y múltiples billeteras simultáneas
-    var monthlyIncomeInput by remember { mutableStateOf("") }
-    var monthlyIncomeCurrency by remember { mutableStateOf(selectedPrimaryCurrency) }
-    var draftWallets by remember {
-        mutableStateOf(
-            buildList {
-                add(
-                    DraftWallet(
-                        name = "Billetera Principal",
-                        currency = initialPrimaryCurrency.ifBlank { selectedCountry.localCurrency },
-                        balanceText = "",
-                        isLocal = true
-                    )
-                )
-                if (!initialSecondaryCurrency.equals("NONE", ignoreCase = true) &&
-                    !initialSecondaryCurrency.equals(initialPrimaryCurrency.ifBlank { selectedCountry.localCurrency }, ignoreCase = true)
-                ) {
-                    add(
-                        DraftWallet(
-                            name = "Billetera Divisas",
-                            currency = initialSecondaryCurrency.ifBlank { "USD" },
-                            balanceText = "",
-                            isLocal = false
-                        )
-                    )
-                }
-            }
-        )
-    }
-
-    // Selector de Avatar Nano Banana (12 disponibles)
-    var selectedAvatarId by remember { mutableStateOf(initialAvatarId.ifBlank { "woman_1" }) }
-    var avatarFilter by remember { mutableStateOf("Todos") }
-
-    // Diálogos
     var showCountryDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showPrimaryCurrencyDialog by remember { mutableStateOf(false) }
     var showSecondaryCurrencyDialog by remember { mutableStateOf(false) }
-    var showIncomeCurrencyDialog by remember { mutableStateOf(false) }
-    var editingWalletCurrencyIdx by remember { mutableStateOf<Int?>(null) }
 
-    // Detección automática de país por IP al abrir la app
-    val syncCurrenciesAndDraftWallets: (String, String) -> Unit = { rawPrimary, rawSecondary ->
+    val syncCurrencies: (String, String) -> Unit = { rawPrimary, rawSecondary ->
         val cleanPrimary = CountryCurrencyConfig.normalizeCurrencyCode(rawPrimary)
         val resolvedSecondary = when {
             rawSecondary.equals("NONE", ignoreCase = true) -> "NONE"
@@ -165,102 +128,45 @@ fun OnboardingScreen(
         }
         selectedPrimaryCurrency = cleanPrimary
         selectedSecondaryCurrency = resolvedSecondary
-        monthlyIncomeCurrency = cleanPrimary
-
-        val updatedWallets = draftWallets.toMutableList()
-        if (updatedWallets.isEmpty()) {
-            updatedWallets.add(
-                DraftWallet(
-                    name = "Billetera Principal",
-                    currency = cleanPrimary,
-                    balanceText = "",
-                    isLocal = true
-                )
-            )
-        } else {
-            val localIdx = updatedWallets.indexOfFirst { it.isLocal }.takeIf { it >= 0 } ?: 0
-            updatedWallets[localIdx] = updatedWallets[localIdx].copy(currency = cleanPrimary, isLocal = true)
-        }
-
-        if (resolvedSecondary == "NONE") {
-            // Quitar billetera secundaria por defecto solo si sigue vacía
-            updatedWallets.removeAll { !it.isLocal && it.balanceText.isBlank() && it.name.startsWith("Billetera") }
-        } else {
-            val nonLocalIdx = updatedWallets.indexOfFirst { !it.isLocal }
-            if (nonLocalIdx >= 0) {
-                val existing = updatedWallets[nonLocalIdx]
-                if (existing.currency.equals(cleanPrimary, ignoreCase = true) || existing.balanceText.isBlank()) {
-                    updatedWallets[nonLocalIdx] = existing.copy(
-                        currency = resolvedSecondary,
-                        name = if (existing.name.startsWith("Billetera")) "Billetera $resolvedSecondary" else existing.name
-                    )
-                }
-            } else if (updatedWallets.none { it.currency.equals(resolvedSecondary, ignoreCase = true) }) {
-                updatedWallets.add(
-                    DraftWallet(
-                        name = "Billetera $resolvedSecondary",
-                        currency = resolvedSecondary,
-                        balanceText = "",
-                        isLocal = false
-                    )
-                )
-            }
-        }
-        // Evitar billeteras por defecto duplicadas con la misma moneda y saldo vacío
-        val seenEmptyCurrencies = mutableSetOf<String>()
-        draftWallets = updatedWallets.filter { w ->
-            if (w.balanceText.isNotBlank()) true
-            else seenEmptyCurrencies.add(w.currency.uppercase())
-        }
     }
 
+    // Track onboarding funnel + non-blocking IP refinement only if locale didn't match cleanly
     LaunchedEffect(Unit) {
-        val detectedCode = BcvExchangeRateService.detectCountryCodeByIp()
-            ?: Locale.getDefault().country.takeIf { it.length == 2 }?.uppercase()
+        FamiUsageTracker.track(context, FamiUsageTracker.FEATURE_ONBOARDING_STARTED)
+        val detectedCode = initialLocaleCountry
+            ?.takeIf { code -> CountryCurrencyConfig.SUPPORTED_COUNTRIES.any { it.code.equals(code, ignoreCase = true) } }
+            ?: BcvExchangeRateService.detectCountryCodeByIp()
         if (!userManuallyPickedCountry && !detectedCode.isNullOrBlank()) {
             val found = CountryCurrencyConfig.SUPPORTED_COUNTRIES.find {
                 it.code.equals(detectedCode, ignoreCase = true)
             }
             if (found != null) {
                 selectedCountry = found
-                syncCurrenciesAndDraftWallets(found.localCurrency, selectedSecondaryCurrency)
-                ipDetectionState = "detected"
-            } else {
-                ipDetectionState = "fallback"
+                syncCurrencies(found.localCurrency, selectedSecondaryCurrency)
             }
-        } else {
-            ipDetectionState = if (detectedCode != null) "detected" else "fallback"
         }
     }
 
     val strings = remember(selectedLanguage) { FamiStrings.get(selectedLanguage) }
-    val isEn = selectedLanguage.lowercase() == "en"
-    val isPt = selectedLanguage.lowercase() == "pt"
+    val isEn = selectedLanguage.lowercase().startsWith("en")
     val accentCoralText = if (paper.isDark) FamiCoralLight else FamiCoralDeep
-    val totalPages = 5
+    val totalPages = 2
     val pagerState = rememberPagerState(pageCount = { totalPages })
-    val finalRole = if (managementMode == "individual") {
-        "Administrador"
-    } else {
-        customRoleInput.trim().ifBlank { selectedRole }
-    }
-
-    val buildFinalWallets: () -> List<Wallet> = {
-        draftWallets.mapNotNull { dw ->
-            val cleanName = dw.name.trim().ifBlank { "Billetera ${dw.currency}" }
-            val bal = dw.balanceText.replace(",", ".").toDoubleOrNull() ?: 0.0
-            Wallet(
-                id = dw.id,
-                name = cleanName,
-                currency = dw.currency,
-                balance = bal,
-                isLocal = dw.isLocal || dw.currency.equals(selectedPrimaryCurrency, ignoreCase = true)
-            )
-        }
+    val finalRole = when {
+        managementMode == "individual" -> "Administrador"
+        familyAction == "join" -> if (selectedRole == "Administrador") "Miembro familiar" else selectedRole
+        else -> selectedRole.ifBlank { "Administrador" }
     }
 
     val finishOnboarding: () -> Unit = {
-        val parsedIncome = monthlyIncomeInput.replace(",", ".").toDoubleOrNull() ?: 0.0
+        FamiUsageTracker.track(context, FamiUsageTracker.FEATURE_ONBOARDING_COMPLETED)
+        val defaultWallet = Wallet(
+            id = UUID.randomUUID().toString().take(8),
+            name = if (isEn) "Main Wallet" else "Billetera Principal",
+            currency = selectedPrimaryCurrency,
+            balance = 0.0,
+            isLocal = true
+        )
         onComplete(
             selectedCountry,
             selectedPrimaryCurrency,
@@ -270,10 +176,10 @@ fun OnboardingScreen(
             managementMode,
             if (managementMode == "individual") "create" else familyAction,
             familyNameInput.trim(),
-            selectedAvatarId,
-            parsedIncome,
-            monthlyIncomeCurrency.ifBlank { selectedPrimaryCurrency },
-            buildFinalWallets(),
+            initialAvatarId.ifBlank { "woman_1" },
+            0.0,
+            selectedPrimaryCurrency,
+            listOf(defaultWallet),
             userAliasInput.trim()
         )
     }
@@ -292,7 +198,7 @@ fun OnboardingScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Cabecera superior con Logo Oficial Fami + Indicador de Hoja + Saltar
+            // Cabecera con Logo Oficial + Progreso (2 pasos) + Omitir
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -303,7 +209,7 @@ fun OnboardingScreen(
                         painter = painterResource(
                             id = if (paper.isDark) R.drawable.ic_fami_logo_white else R.drawable.ic_fami_logo_wide
                         ),
-                        contentDescription = "Logo Oficial Fami",
+                        contentDescription = "Fami",
                         modifier = Modifier.height(26.dp),
                         contentScale = ContentScale.FillHeight
                     )
@@ -314,25 +220,25 @@ fun OnboardingScreen(
                         border = BorderStroke(1.2.dp, paper.border)
                     ) {
                         Text(
-                            text = if (isEn) "SHEET ${pagerState.currentPage + 1}/$totalPages" else "HOJA ${pagerState.currentPage + 1}/$totalPages",
-                            fontSize = 9.5.sp,
+                            text = if (isEn) "STEP ${pagerState.currentPage + 1}/$totalPages" else "PASO ${pagerState.currentPage + 1}/$totalPages",
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
                             color = paper.ink,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
 
-                if (pagerState.currentPage < totalPages - 1) {
+                if (pagerState.currentPage == 0) {
                     Tactile3DButton(
                         onClick = finishOnboarding,
                         faceColor = paper.sheet,
                         lipColor = paper.lipPaper,
                         lipHeight = 3.dp,
                         cornerRadius = 10.dp,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Text(strings.skipBtn, color = paper.ink, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                        Text(strings.skipBtn, color = paper.ink, fontSize = 12.sp, fontWeight = FontWeight.Black)
                     }
                 }
             }
@@ -357,12 +263,12 @@ fun OnboardingScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(start = 28.dp, end = 16.dp, top = 8.dp, bottom = 18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(start = 26.dp, end = 16.dp, top = 8.dp, bottom = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(11.dp)
                     ) {
                         when (page) {
                             // ==============================================================
-                            // HOJA 1: BIENVENIDA CON MASCOTA + ACCESO DIRECTO + PAÍS + IDIOMA
+                            // PASO 1: BIENVENIDA RÁPIDA + IDIOMA (ES/EN) + PAÍS & MONEDAS
                             // ==============================================================
                             0 -> {
                                 Surface(
@@ -371,126 +277,10 @@ fun OnboardingScreen(
                                     border = BorderStroke(1.2.dp, paper.border)
                                 ) {
                                     Text(
-                                        text = if (isEn) "✨ STEP 1 • WELCOME TO FAMI" else "✨ PASO 1 • BIENVENIDA A FAMI",
-                                        fontSize = 9.5.sp,
+                                        text = if (isEn) "✨ STEP 1 • READY IN SECONDS" else "✨ PASO 1 • LISTO EN SEGUNDOS",
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Black,
                                         color = accentCoralText,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(155.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(134.dp)
-                                            .clip(CircleShape)
-                                            .background(paper.stickyYellow.copy(alpha = 0.42f))
-                                    )
-                                    Image(
-                                        painter = painterResource(id = R.drawable.fami_onboarding_1),
-                                        contentDescription = "Mascota Fami",
-                                        modifier = Modifier.fillMaxHeight().padding(vertical = 4.dp),
-                                        contentScale = ContentScale.Fit
-                                    )
-                                }
-
-                                Text(
-                                    text = if (isEn) "Hi! I'm Fami 🐾" else "¡Hola! Soy Fami 🐾",
-                                    fontSize = 21.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = paper.ink
-                                )
-
-                                RuledNotebookText(
-                                    text = if (isEn)
-                                        "Let's set up your family or personal space step by step. Everything adapts to your country and currency."
-                                    else
-                                        "Vamos a preparar tu espacio familiar o personal paso a paso. Todo se adapta a tu país, idioma y monedas.",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = paper.inkMuted,
-                                    lineHeight = 24.sp
-                                )
-
-                                // Acceso directo para usuarios que ya tienen cuenta creada
-                                Tactile3DButton(
-                                    onClick = onLoginExisting,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    faceColor = paper.stickyYellow,
-                                    lipColor = Lip3DGold,
-                                    lipHeight = 3.dp,
-                                    cornerRadius = 12.dp,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
-                                ) {
-                                    Text(
-                                        text = when (selectedLanguage.lowercase()) {
-                                            "en" -> "🔑 Already have an account? Sign In"
-                                            "pt" -> "🔑 Já tem conta? Entrar"
-                                            else -> "🔑 ¿Ya tienes cuenta? Iniciar Sesión"
-                                        },
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = paper.ink
-                                    )
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (ipDetectionState == "detected") paper.stickyMint else paper.stickyYellow)
-                                        .border(1.4.dp, paper.border, RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 10.dp, vertical = 7.dp)
-                                ) {
-                                    Text(
-                                        text = when (ipDetectionState) {
-                                            "loading" -> "🌐 ${strings.ipDetecting}"
-                                            else -> "📍 ${strings.ipDetectedPrefix} ${selectedCountry.flag} ${selectedCountry.name} (${selectedCountry.localCurrency})"
-                                        },
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = paper.ink
-                                    )
-                                }
-
-                                NotebookDropdownField(
-                                    label = "🌍 ${strings.countryLabel}",
-                                    value = "${selectedCountry.flag} ${selectedCountry.name} (${selectedCountry.code})",
-                                    subtitle = "${selectedCountry.rateProvider} • ${CountryCurrencyConfig.SUPPORTED_COUNTRIES.size} países",
-                                    onClick = { showCountryDialog = true }
-                                )
-
-                                val langOption = remember(selectedLanguage) {
-                                    CountryCurrencyConfig.getLanguageOption(selectedLanguage)
-                                }
-                                NotebookDropdownField(
-                                    label = "🗣️ ${strings.languageLabel}",
-                                    value = "${langOption.flag} ${langOption.nativeName}",
-                                    subtitle = if (selectedLanguage == CountryCurrencyConfig.detectSystemLanguageCode())
-                                        "Automático del teléfono (${langOption.name})" else "Idioma seleccionado manualmente",
-                                    onClick = { showLanguageDialog = true }
-                                )
-                            }
-
-                            // ==============================================================
-                            // HOJA 2: MONEDAS PREFERIDAS (LOCAL + EXTRA OPCIONAL)
-                            // ==============================================================
-                            1 -> {
-                                Surface(
-                                    color = paper.stickyMint,
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.2.dp, paper.border)
-                                ) {
-                                    Text(
-                                        text = if (isEn) "💱 STEP 2 • PREFERRED CURRENCIES" else "💱 PASO 2 • MONEDAS PREFERIDAS",
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = paper.ink,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
@@ -498,89 +288,129 @@ fun OnboardingScreen(
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(68.dp)
+                                            .size(86.dp)
                                             .clip(CircleShape)
-                                            .background(paper.stickyMint.copy(alpha = 0.55f)),
+                                            .background(paper.stickyYellow.copy(alpha = 0.45f)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Image(
-                                            painter = painterResource(id = R.drawable.fami_onboarding_2),
-                                            contentDescription = "Monedas Fami",
+                                            painter = painterResource(id = R.drawable.fami_onboarding_1),
+                                            contentDescription = "Fami",
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .padding(3.dp),
+                                                .padding(4.dp),
                                             contentScale = ContentScale.Fit
                                         )
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (isEn) "Local + Optional Extra" else "Moneda Local + Extra Opcional",
-                                            fontSize = 18.sp,
+                                            text = if (isEn) "Hi! I'm Fami 🐾" else "¡Hola! Soy Fami 🐾",
+                                            fontSize = 20.sp,
                                             fontWeight = FontWeight.Black,
                                             color = paper.ink
                                         )
                                         Text(
-                                            text = if (isEn) "Track amounts in your local currency and convert live if you want."
-                                            else "Anota en tu moneda local y activa una segunda divisa para convertir en vivo.",
-                                            fontSize = 11.5.sp,
+                                            text = if (isEn)
+                                                "Log expenses in 1 tap by voice or receipt photo, synced in your currency."
+                                            else
+                                                "Anota gastos en 1 toque por voz o foto de factura, adaptado a tu moneda.",
+                                            fontSize = 12.sp,
                                             color = paper.inkMuted,
-                                            fontWeight = FontWeight.SemiBold
+                                            fontWeight = FontWeight.SemiBold,
+                                            lineHeight = 16.sp
                                         )
                                     }
                                 }
 
-                                val primSym = CountryCurrencyConfig.getCurrencySymbol(selectedPrimaryCurrency)
-                                NotebookDropdownField(
-                                    label = "💵 ${strings.primaryCurrencyLabel}",
-                                    value = "$selectedPrimaryCurrency ($primSym)",
-                                    subtitle = "Basada en ${selectedCountry.flag} ${selectedCountry.name} (tocar para cambiar)",
-                                    onClick = { showPrimaryCurrencyDialog = true }
-                                )
+                                Tactile3DButton(
+                                    onClick = onLoginExisting,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    faceColor = paper.stickyYellow,
+                                    lipColor = Lip3DGold,
+                                    lipHeight = 3.dp,
+                                    cornerRadius = 12.dp,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp)
+                                ) {
+                                    Text(
+                                        text = if (isEn) "🔑 Already have an account? Sign In"
+                                        else "🔑 ¿Ya tienes cuenta? Iniciar Sesión",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = paper.ink
+                                    )
+                                }
 
-                                val secValue = if (selectedSecondaryCurrency == "NONE") {
-                                    "🚫 Oculta (Solo moneda local)"
-                                } else {
-                                    "$selectedSecondaryCurrency (${CountryCurrencyConfig.getCurrencySymbol(selectedSecondaryCurrency)})"
+                                val langOption = remember(selectedLanguage) {
+                                    CountryCurrencyConfig.getLanguageOption(selectedLanguage)
                                 }
                                 NotebookDropdownField(
-                                    label = "⇄ ${strings.secondaryCurrencyLabel} (Opcional)",
-                                    value = secValue,
-                                    subtitle = if (selectedSecondaryCurrency == "NONE")
-                                        "Sin conversión secundaria en pantalla"
-                                    else
-                                        "Verás tus montos convertidos entre $selectedPrimaryCurrency y $selectedSecondaryCurrency",
-                                    onClick = { showSecondaryCurrencyDialog = true }
+                                    label = "🗣️ ${strings.languageLabel}",
+                                    value = "${langOption.flag} ${langOption.nativeName}",
+                                    subtitle = if (isEn) "English or Español (100% translated)"
+                                    else "Español o English (100% traducido)",
+                                    onClick = { showLanguageDialog = true }
                                 )
 
-                                Text(
-                                    text = "⚡ Atajos rápidos para moneda de conversión:",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = paper.ink
+                                NotebookDropdownField(
+                                    label = "🌍 ${strings.countryLabel}",
+                                    value = "${selectedCountry.flag} ${selectedCountry.name} (${selectedCountry.code})",
+                                    subtitle = "${selectedCountry.rateProvider} • ${CountryCurrencyConfig.SUPPORTED_COUNTRIES.size} ${if (isEn) "countries" else "países"}",
+                                    onClick = { showCountryDialog = true }
                                 )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        val primSym = CountryCurrencyConfig.getCurrencySymbol(selectedPrimaryCurrency)
+                                        NotebookDropdownField(
+                                            label = if (isEn) "💵 Local Currency" else "💵 Moneda Local",
+                                            value = "$selectedPrimaryCurrency ($primSym)",
+                                            subtitle = if (isEn) "Tap to change" else "Toca para cambiar",
+                                            onClick = { showPrimaryCurrencyDialog = true }
+                                        )
+                                    }
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        val secVal = if (selectedSecondaryCurrency == "NONE") {
+                                            if (isEn) "🚫 None" else "🚫 Ninguna"
+                                        } else {
+                                            "$selectedSecondaryCurrency (${CountryCurrencyConfig.getCurrencySymbol(selectedSecondaryCurrency)})"
+                                        }
+                                        NotebookDropdownField(
+                                            label = if (isEn) "⇄ Extra Currency" else "⇄ Moneda Extra",
+                                            value = secVal,
+                                            subtitle = if (isEn) "Live conversion" else "Conversión en vivo",
+                                            onClick = { showSecondaryCurrencyDialog = true }
+                                        )
+                                    }
+                                }
 
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    listOf("USD" to "🇺🇸 USD ($)", "EUR" to "🇪🇺 EUR (€)", "NONE" to "🚫 Solo Local").forEach { (code, label) ->
+                                    listOf(
+                                        "USD" to "🇺🇸 USD ($)",
+                                        "EUR" to "🇪🇺 EUR (€)",
+                                        "USDT" to "🪙 USDT",
+                                        "NONE" to (if (isEn) "🚫 Local Only" else "🚫 Solo Local")
+                                    ).forEach { (code, label) ->
                                         val isSameAsPrimary = code != "NONE" && code.equals(selectedPrimaryCurrency, ignoreCase = true)
                                         if (!isSameAsPrimary) {
                                             val active = selectedSecondaryCurrency.equals(code, ignoreCase = true)
                                             Tactile3DButton(
-                                                onClick = {
-                                                    syncCurrenciesAndDraftWallets(selectedPrimaryCurrency, code)
-                                                },
+                                                onClick = { syncCurrencies(selectedPrimaryCurrency, code) },
                                                 faceColor = if (active) FamiCoral else paper.sheetCream,
                                                 lipColor = if (active) Lip3DCoral else paper.lipPaper,
                                                 lipHeight = 2.5.dp,
                                                 cornerRadius = 10.dp,
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
                                             ) {
                                                 Text(
                                                     text = label,
@@ -592,37 +422,20 @@ fun OnboardingScreen(
                                         }
                                     }
                                 }
-
-                                StickyNoteSheet(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    noteColor = paper.stickyYellow
-                                ) {
-                                    RuledNotebookText(
-                                        text = if (selectedSecondaryCurrency == "NONE")
-                                            "Modo simple activo: solo se mostrará tu moneda local ($selectedPrimaryCurrency)."
-                                        else
-                                            "Conversión activa: tus gastos en $selectedPrimaryCurrency mostrarán equivalente en $selectedSecondaryCurrency.",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = paper.ink,
-                                        lineHeight = 24.sp,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                    )
-                                }
                             }
 
                             // ==============================================================
-                            // HOJA 3: MODO FAMILIAR VS INDIVIDUAL + CREAR/UNIRSE + ROLES
+                            // PASO 2: ESPACIO PERSONAL O FAMILIAR + ALIAS Y ARRANQUE DIRECTO
                             // ==============================================================
-                            2 -> {
+                            1 -> {
                                 Surface(
-                                    color = paper.stickyYellow,
+                                    color = paper.stickyMint,
                                     shape = RoundedCornerShape(8.dp),
                                     border = BorderStroke(1.2.dp, paper.border)
                                 ) {
                                     Text(
-                                        text = if (isEn) "🏡 STEP 3 • HOUSEHOLD MODE & ROLE" else "🏡 PASO 3 • MODO DE USO, FAMILIA Y ROL",
-                                        fontSize = 9.5.sp,
+                                        text = if (isEn) "🏡 STEP 2 • YOUR SPACE" else "🏡 PASO 2 • TU ESPACIO",
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Black,
                                         color = paper.ink,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -630,8 +443,8 @@ fun OnboardingScreen(
                                 }
 
                                 Text(
-                                    text = if (isEn) "How will you use Fami?" else "¿Cómo vas a usar Fami?",
-                                    fontSize = 18.sp,
+                                    text = if (isEn) "How will you use Fami?" else "¿Cómo usarás Fami?",
+                                    fontSize = 19.sp,
                                     fontWeight = FontWeight.Black,
                                     color = paper.ink
                                 )
@@ -648,11 +461,21 @@ fun OnboardingScreen(
                                         lipColor = if (isFam) Lip3DCoral else paper.lipPaper,
                                         lipHeight = 3.5.dp,
                                         cornerRadius = 12.dp,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("👨‍👩‍👧‍👦 Familiar", fontSize = 13.sp, fontWeight = FontWeight.Black, color = if (isFam) Color.White else paper.ink)
-                                            Text("Compartido en casa", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = if (isFam) Color.White.copy(alpha = 0.9f) else paper.inkMuted)
+                                            Text(
+                                                if (isEn) "👨‍👩‍👧‍👦 Family" else "👨‍👩‍👧‍👦 Familiar",
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = if (isFam) Color.White else paper.ink
+                                            )
+                                            Text(
+                                                if (isEn) "Shared home" else "Compartido en casa",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isFam) Color.White.copy(alpha = 0.9f) else paper.inkMuted
+                                            )
                                         }
                                     }
 
@@ -668,22 +491,26 @@ fun OnboardingScreen(
                                         lipColor = if (isInd) paper.lipNavy else paper.lipPaper,
                                         lipHeight = 3.5.dp,
                                         cornerRadius = 12.dp,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("👤 Individual", fontSize = 13.sp, fontWeight = FontWeight.Black, color = if (isInd) Color.White else paper.ink)
-                                            Text("Solo mis finanzas", fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = if (isInd) Color.White.copy(alpha = 0.9f) else paper.inkMuted)
+                                            Text(
+                                                if (isEn) "👤 Personal" else "👤 Individual",
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = if (isInd) Color.White else paper.ink
+                                            )
+                                            Text(
+                                                if (isEn) "Just my finances" else "Solo mis finanzas",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isInd) Color.White.copy(alpha = 0.9f) else paper.inkMuted
+                                            )
                                         }
                                     }
                                 }
 
                                 if (managementMode == "familiar") {
-                                    Text(
-                                        text = "¿Qué deseas hacer ahora?",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = paper.ink
-                                    )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -699,9 +526,14 @@ fun OnboardingScreen(
                                             lipColor = if (isCreate) Lip3DMint else paper.lipPaper,
                                             lipHeight = 3.dp,
                                             cornerRadius = 10.dp,
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                                         ) {
-                                            Text("✨ Crear Familia", fontSize = 11.5.sp, fontWeight = FontWeight.Black, color = paper.ink)
+                                            Text(
+                                                if (isEn) "✨ Create Home" else "✨ Crear Hogar",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = paper.ink
+                                            )
                                         }
 
                                         val isJoin = familyAction == "join"
@@ -715,66 +547,31 @@ fun OnboardingScreen(
                                             lipColor = if (isJoin) Lip3DCoral else paper.lipPaper,
                                             lipHeight = 3.dp,
                                             cornerRadius = 10.dp,
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                                         ) {
-                                            Text("🔑 Unirme con Código", fontSize = 11.5.sp, fontWeight = FontWeight.Black, color = paper.ink)
+                                            Text(
+                                                if (isEn) "🔑 Join with Code" else "🔑 Unirme con Código",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = paper.ink
+                                            )
                                         }
-                                    }
-                                }
-
-                                if (managementMode == "individual" || familyAction == "create") {
-                                    OutlinedTextField(
-                                        value = familyNameInput,
-                                        onValueChange = { familyNameInput = it },
-                                        label = {
-                                            Text(
-                                                if (managementMode == "individual") "Nombre de tu Espacio Personal" else "Nombre de la Familia / Hogar",
-                                                fontSize = 11.sp
-                                            )
-                                        },
-                                        placeholder = {
-                                            Text(
-                                                if (managementMode == "individual") "Ej: Mis Finanzas" else "Ej: Familia Pérez García",
-                                                fontSize = 11.sp,
-                                                color = paper.inkMuted
-                                            )
-                                        },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = FamiCoral,
-                                            unfocusedBorderColor = paper.border.copy(alpha = 0.5f),
-                                            focusedContainerColor = paper.sheetCream,
-                                            unfocusedContainerColor = paper.sheetCream,
-                                            focusedTextColor = paper.ink,
-                                            unfocusedTextColor = paper.ink
-                                        )
-                                    )
-                                } else {
-                                    StickyNoteSheet(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        noteColor = paper.stickyMint
-                                    ) {
-                                        Text(
-                                            text = "📲 Al terminar las hojas podrás escribir el Código Familiar que te dio el Administrador para sincronizarte al instante.",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = paper.ink,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                        )
                                     }
                                 }
 
                                 OutlinedTextField(
                                     value = userAliasInput,
                                     onValueChange = { userAliasInput = it },
-                                    label = { Text(if (isEn) "Your Alias / Nickname (shown in app)" else "Tu Nombre o Alias (como aparecerás en la app)", fontSize = 11.sp) },
-                                    placeholder = { Text(if (isEn) "e.g., Mom, Alex, Sofia..." else "Ej: Mamá, Carlos, Sofía...", fontSize = 11.sp, color = paper.inkMuted) },
-                                    supportingText = {
+                                    label = {
                                         Text(
-                                            if (isEn) "We will always show this alias instead of your email" else "Usaremos este alias en todas las notas y tareas en lugar de tu correo",
-                                            fontSize = 10.sp,
+                                            if (isEn) "Your Name or Alias" else "Tu Nombre o Alias",
+                                            fontSize = 12.sp
+                                        )
+                                    },
+                                    placeholder = {
+                                        Text(
+                                            if (isEn) "e.g., Alex, Mom, Sofia..." else "Ej: Carlos, Mamá, Sofía...",
+                                            fontSize = 12.sp,
                                             color = paper.inkMuted
                                         )
                                     },
@@ -791,429 +588,60 @@ fun OnboardingScreen(
                                     )
                                 )
 
-                                if (managementMode == "familiar") {
-                                    Text(
-                                        text = "👑 ${strings.familyRoleLabel}:",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = paper.ink
-                                    )
-
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        CountryCurrencyConfig.FAMILY_ROLES.forEach { roleOpt ->
-                                            val label = when (selectedLanguage) {
-                                                "en" -> roleOpt.labelEn
-                                                "pt" -> roleOpt.labelPt
-                                                else -> roleOpt.labelEs
-                                            }
-                                            val isChosen = customRoleInput.isBlank() && selectedRole.equals(label, ignoreCase = true)
-                                            Tactile3DButton(
-                                                onClick = {
-                                                    selectedRole = label
-                                                    customRoleInput = ""
-                                                },
-                                                faceColor = if (isChosen) FamiCoral else paper.sheetCream,
-                                                lipColor = if (isChosen) Lip3DCoral else paper.lipPaper,
-                                                lipHeight = 2.5.dp,
-                                                cornerRadius = 10.dp,
-                                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
-                                            ) {
-                                                Text(
-                                                    text = "${roleOpt.emoji} $label",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Black,
-                                                    color = if (isChosen) Color.White else paper.ink
-                                                )
-                                            }
-                                        }
-                                    }
-
+                                if (managementMode == "individual" || familyAction == "create") {
                                     OutlinedTextField(
-                                        value = customRoleInput,
-                                        onValueChange = { customRoleInput = it },
-                                        placeholder = { Text(strings.customRoleHint, fontSize = 11.sp, color = paper.inkMuted) },
+                                        value = familyNameInput,
+                                        onValueChange = { familyNameInput = it },
+                                        label = {
+                                            Text(
+                                                if (managementMode == "individual") {
+                                                    if (isEn) "Space Name (Optional)" else "Nombre de tu Espacio (Opcional)"
+                                                } else {
+                                                    if (isEn) "Home / Family Name (Optional)" else "Nombre de la Familia (Opcional)"
+                                                },
+                                                fontSize = 12.sp
+                                            )
+                                        },
+                                        placeholder = {
+                                            Text(
+                                                if (managementMode == "individual") {
+                                                    if (isEn) "e.g., My Finances" else "Ej: Mis Finanzas"
+                                                } else {
+                                                    if (isEn) "e.g., Garcia Family" else "Ej: Familia Pérez"
+                                                },
+                                                fontSize = 12.sp,
+                                                color = paper.inkMuted
+                                            )
+                                        },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = FamiCoral,
-                                            unfocusedBorderColor = paper.border.copy(alpha = 0.45f),
+                                            unfocusedBorderColor = paper.border.copy(alpha = 0.5f),
                                             focusedContainerColor = paper.sheetCream,
                                             unfocusedContainerColor = paper.sheetCream,
                                             focusedTextColor = paper.ink,
                                             unfocusedTextColor = paper.ink
                                         )
                                     )
-                                } else {
-                                    StickyNoteSheet(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        noteColor = paper.stickySky
-                                    ) {
-                                        Text(
-                                            text = when {
-                                                isEn -> "👤 In Personal Mode you have full control over your finances, goals, and tasks. You can switch to Family Mode anytime in Settings."
-                                                isPt -> "👤 No Modo Individual você tem controle total das suas finanças, metas e tarefas. Você pode mudar para Modo Familiar quando quiser nos Ajustes."
-                                                else -> "👤 En Modo Individual tienes control total de tus finanzas, metas y tareas. Podrás cambiar a Modo Familiar cuando quieras desde Ajustes."
-                                            },
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = paper.ink,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                        )
-                                    }
                                 }
-                            }
 
-                            // ==============================================================
-                            // HOJA 4: INGRESO MENSUAL Y MÚLTIPLES BILLETERAS SIMULTÁNEAS
-                            // ==============================================================
-                            3 -> {
-                                val isJoiningFamily = managementMode == "familiar" && familyAction == "join"
-                                Surface(
-                                    color = paper.stickyMint,
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.2.dp, paper.border)
+                                StickyNoteSheet(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    noteColor = paper.stickyYellow
                                 ) {
-                                    Text(
-                                        text = when {
-                                            isJoiningFamily && isEn -> "💼 STEP 4 • YOUR WALLETS (OPTIONAL)"
-                                            isJoiningFamily -> "💼 PASO 4 • TUS BILLETERAS (OPCIONAL)"
-                                            isEn -> "💼 STEP 4 • INCOME & MULTI-WALLETS"
-                                            else -> "💼 PASO 4 • INGRESO MENSUAL Y BILLETERAS"
-                                        },
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Black,
+                                    RuledNotebookText(
+                                        text = if (isEn)
+                                            "We'll auto-create your main wallet in $selectedPrimaryCurrency. You can add extra banks, monthly budget, avatar & optional PIN lock anytime in Settings."
+                                        else
+                                            "Crearemos tu billetera principal en $selectedPrimaryCurrency automáticamente. Podrás añadir bancos, presupuesto, avatar y PIN opcional luego en Ajustes.",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
                                         color = paper.ink,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        lineHeight = 20.sp,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                     )
-                                }
-
-                                Text(
-                                    text = when {
-                                        isJoiningFamily && isEn -> "Your Starting Wallets"
-                                        isJoiningFamily -> "Tus Billeteras Iniciales"
-                                        isEn -> "Income & Wallets"
-                                        else -> "Tu Ingreso y Billeteras"
-                                    },
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = paper.ink
-                                )
-
-                                Text(
-                                    text = when {
-                                        isJoiningFamily && isEn -> "The household budget syncs from your family admin. You can optionally add your own wallets here."
-                                        isJoiningFamily -> "El presupuesto base se sincronizará del administrador de tu hogar. Aquí puedes configurar tus billeteras personales si deseas."
-                                        isEn -> "Set an approximate monthly income and manage local & foreign wallets at the same time."
-                                        else -> "Define tu ingreso mensual aproximado y configura billeteras en moneda local y extranjera simultáneamente."
-                                    },
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = paper.inkMuted
-                                )
-
-                                if (isJoiningFamily) {
-                                    StickyNoteSheet(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        noteColor = paper.stickyYellow
-                                    ) {
-                                        Text(
-                                            text = if (isEn)
-                                                "🔗 Joining an existing home: you can skip this or leave balances empty and edit them inside Fami."
-                                            else
-                                                "🔗 Al unirte a un hogar existente puedes dejar los saldos en blanco y ajustar tus billeteras luego dentro de Fami.",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = paper.ink,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                        )
-                                    }
-                                } else {
-                                    // Ingreso mensual + Moneda
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        OutlinedTextField(
-                                            value = monthlyIncomeInput,
-                                            onValueChange = { monthlyIncomeInput = it },
-                                            label = { Text(if (isEn) "Monthly Income" else "Ingreso Mensual", fontSize = 11.sp) },
-                                            placeholder = { Text(if (isEn) "e.g. 1500" else "Ej: 1500", fontSize = 11.sp) },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1.4f),
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedBorderColor = FamiCoral,
-                                                unfocusedBorderColor = paper.border.copy(alpha = 0.5f),
-                                                focusedContainerColor = paper.sheetCream,
-                                                unfocusedContainerColor = paper.sheetCream,
-                                                focusedTextColor = paper.ink,
-                                                unfocusedTextColor = paper.ink
-                                            )
-                                        )
-
-                                        Tactile3DButton(
-                                            onClick = { showIncomeCurrencyDialog = true },
-                                            faceColor = paper.stickyYellow,
-                                            lipColor = Lip3DGold,
-                                            lipHeight = 3.dp,
-                                            cornerRadius = 12.dp,
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp)
-                                        ) {
-                                            Text(
-                                                text = "$monthlyIncomeCurrency ▼",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Black,
-                                                color = paper.ink
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "🏦 Billeteras (${draftWallets.size})",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = paper.ink
-                                    )
-                                    Tactile3DButton(
-                                        onClick = {
-                                            val defaultExtra = if (selectedSecondaryCurrency != "NONE") selectedSecondaryCurrency else "USD"
-                                            draftWallets = draftWallets + DraftWallet(
-                                                name = "Billetera ${draftWallets.size + 1}",
-                                                currency = defaultExtra,
-                                                balanceText = "",
-                                                isLocal = false
-                                            )
-                                        },
-                                        faceColor = paper.stickyMint,
-                                        lipColor = Lip3DMint,
-                                        lipHeight = 2.5.dp,
-                                        cornerRadius = 10.dp,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                                    ) {
-                                        Icon(Icons.Default.Add, contentDescription = null, tint = paper.ink, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Agregar Billetera", fontSize = 10.5.sp, fontWeight = FontWeight.Black, color = paper.ink)
-                                    }
-                                }
-
-                                draftWallets.forEachIndexed { idx, w ->
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (w.isLocal) paper.stickyPeach.copy(alpha = if (paper.isDark) 0.75f else 0.65f) else paper.sheetCream,
-                                        border = BorderStroke(1.4.dp, paper.border)
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = if (w.isLocal) "🏠 MONEDA LOCAL" else "🌐 DIVISA / EXTRA",
-                                                    fontSize = 9.5.sp,
-                                                    fontWeight = FontWeight.Black,
-                                                    color = accentCoralText
-                                                )
-                                                if (draftWallets.size > 1) {
-                                                    IconButton(
-                                                        onClick = {
-                                                            draftWallets = draftWallets.filterIndexed { i, _ -> i != idx }
-                                                        },
-                                                        modifier = Modifier.size(22.dp)
-                                                    ) {
-                                                        Icon(Icons.Default.Delete, contentDescription = "Quitar", tint = FamiAlertRed, modifier = Modifier.size(15.dp))
-                                                    }
-                                                }
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                BankLogoBadge(
-                                                    walletName = w.name,
-                                                    currency = w.currency,
-                                                    size = 28.dp
-                                                )
-                                                OutlinedTextField(
-                                                    value = w.name,
-                                                    onValueChange = { newVal ->
-                                                        draftWallets = draftWallets.mapIndexed { i, old -> if (i == idx) old.copy(name = newVal) else old }
-                                                    },
-                                                    label = { Text("Banco / Billetera", fontSize = 10.sp) },
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1.3f),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    colors = OutlinedTextFieldDefaults.colors(
-                                                        focusedBorderColor = FamiCoral,
-                                                        unfocusedBorderColor = paper.border.copy(alpha = 0.4f),
-                                                        focusedContainerColor = paper.sheet,
-                                                        unfocusedContainerColor = paper.sheet,
-                                                        focusedTextColor = paper.ink,
-                                                        unfocusedTextColor = paper.ink
-                                                    )
-                                                )
-                                                OutlinedTextField(
-                                                    value = w.balanceText,
-                                                    onValueChange = { newVal ->
-                                                        draftWallets = draftWallets.mapIndexed { i, old -> if (i == idx) old.copy(balanceText = newVal) else old }
-                                                    },
-                                                    label = { Text("Saldo", fontSize = 10.sp) },
-                                                    placeholder = { Text("0.00", fontSize = 10.sp) },
-                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1f),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    colors = OutlinedTextFieldDefaults.colors(
-                                                        focusedBorderColor = FamiCoral,
-                                                        unfocusedBorderColor = paper.border.copy(alpha = 0.4f),
-                                                        focusedContainerColor = paper.sheet,
-                                                        unfocusedContainerColor = paper.sheet,
-                                                        focusedTextColor = paper.ink,
-                                                        unfocusedTextColor = paper.ink
-                                                    )
-                                                )
-                                                Tactile3DButton(
-                                                    onClick = { editingWalletCurrencyIdx = idx },
-                                                    faceColor = paper.stickyYellow,
-                                                    lipColor = Lip3DGold,
-                                                    lipHeight = 2.5.dp,
-                                                    cornerRadius = 10.dp,
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp)
-                                                ) {
-                                                    Text(w.currency, fontSize = 11.sp, fontWeight = FontWeight.Black, color = paper.ink)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // ==============================================================
-                            // HOJA 5: SELECTOR DE 12 AVATARES NANO BANANA (M/F, ADULTOS/MENORES)
-                            // ==============================================================
-                            4 -> {
-                                Surface(
-                                    color = paper.stickyPeach,
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.2.dp, paper.border)
-                                ) {
-                                    Text(
-                                        text = if (isEn) "🎨 STEP 5 • CHOOSE YOUR AVATAR" else "🎨 PASO 5 • ELIGE TU AVATAR DE CUENTA",
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = accentCoralText,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-
-                                Text(
-                                    text = if (isEn) "Pick Your Fami Character" else "¿Cuál te representa mejor?",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = paper.ink
-                                )
-
-                                // Filtros por Adultos / Menores / F / M
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf("Todos", "Adultos", "Menores", "Femenino", "Masculino").forEach { filter ->
-                                        val active = avatarFilter == filter
-                                        Tactile3DButton(
-                                            onClick = { avatarFilter = filter },
-                                            faceColor = if (active) FamiCoral else paper.sheetCream,
-                                            lipColor = if (active) Lip3DCoral else paper.lipPaper,
-                                            lipHeight = 2.dp,
-                                            cornerRadius = 9.dp,
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                                        ) {
-                                            Text(
-                                                text = filter,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Black,
-                                                color = if (active) Color.White else paper.ink
-                                            )
-                                        }
-                                    }
-                                }
-
-                                val shownAvatars = remember(avatarFilter) {
-                                    when (avatarFilter) {
-                                        "Adultos" -> AvatarCatalog.ALL.filter { it.ageGroup == "Adulto" }
-                                        "Menores" -> AvatarCatalog.ALL.filter { it.ageGroup == "Menor" }
-                                        "Femenino" -> AvatarCatalog.ALL.filter { it.gender == "F" }
-                                        "Masculino" -> AvatarCatalog.ALL.filter { it.gender == "M" }
-                                        else -> AvatarCatalog.ALL
-                                    }
-                                }
-
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    shownAvatars.chunked(3).forEach { rowItems ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            rowItems.forEach { av ->
-                                                val isSel = selectedAvatarId == av.id
-                                                Surface(
-                                                    onClick = { selectedAvatarId = av.id },
-                                                    modifier = Modifier.weight(1f),
-                                                    shape = RoundedCornerShape(14.dp),
-                                                    color = if (isSel) paper.stickyYellow else paper.sheetCream,
-                                                    border = BorderStroke(if (isSel) 2.2.dp else 1.2.dp, if (isSel) FamiCoral else paper.border)
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .padding(vertical = 8.dp, horizontal = 6.dp)
-                                                            .fillMaxWidth(),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(64.dp)
-                                                                .clip(CircleShape)
-                                                                .background(paper.sheet)
-                                                                .border(
-                                                                    width = if (isSel) 2.dp else 1.4.dp,
-                                                                    color = if (isSel) FamiCoral else paper.border,
-                                                                    shape = CircleShape
-                                                                )
-                                                        ) {
-                                                            Image(
-                                                                painter = painterResource(id = av.drawableRes),
-                                                                contentDescription = av.labelEs,
-                                                                modifier = Modifier.fillMaxSize(),
-                                                                contentScale = ContentScale.Crop
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            repeat(3 - rowItems.size) {
-                                                Spacer(modifier = Modifier.weight(1f))
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -1221,7 +649,7 @@ fun OnboardingScreen(
                 }
             }
 
-            // Indicador de Hojas (interactivo)
+            // Indicador de Páginas (2 puntos)
             Row(
                 modifier = Modifier.padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.Center
@@ -1232,7 +660,7 @@ fun OnboardingScreen(
                         modifier = Modifier
                             .padding(horizontal = 4.dp)
                             .height(10.dp)
-                            .width(if (isSelected) 26.dp else 10.dp)
+                            .width(if (isSelected) 28.dp else 10.dp)
                             .clip(CircleShape)
                             .background(if (isSelected) FamiCoral else paper.sheet)
                             .border(1.5.dp, paper.border, CircleShape)
@@ -1243,7 +671,7 @@ fun OnboardingScreen(
                 }
             }
 
-            // Botones inferiores 3D: Anterior / Siguiente Hoja o Abrir Mi Cuaderno
+            // Botones inferiores 3D
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1259,9 +687,14 @@ fun OnboardingScreen(
                         lipColor = paper.lipPaper,
                         lipHeight = 5.dp,
                         cornerRadius = 14.dp,
-                        contentPadding = PaddingValues(vertical = 13.dp, horizontal = 16.dp)
+                        contentPadding = PaddingValues(vertical = 14.dp, horizontal = 16.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Anterior", tint = paper.ink, modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = if (isEn) "Back" else "Anterior",
+                            tint = paper.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
 
@@ -1280,12 +713,9 @@ fun OnboardingScreen(
                     lipColor = Lip3DCoral,
                     lipHeight = 5.dp,
                     cornerRadius = 14.dp,
-                    contentPadding = PaddingValues(vertical = 13.dp, horizontal = 20.dp)
+                    contentPadding = PaddingValues(vertical = 14.dp, horizontal = 20.dp)
                 ) {
-                    val btnLabel = when {
-                        pagerState.currentPage == totalPages - 1 -> strings.openNotebook
-                        else -> strings.nextSheet
-                    }
+                    val btnLabel = if (pagerState.currentPage == totalPages - 1) strings.openNotebook else strings.nextSheet
                     Text(
                         text = btnLabel,
                         color = Color.White,
@@ -1304,25 +734,25 @@ fun OnboardingScreen(
             }
         }
 
-        // Diálogo Buscable de Todos los Países de Google Play
         if (showCountryDialog) {
             GooglePlayCountryPickerDialog(
                 selectedCountryCode = selectedCountry.code,
                 searchHint = strings.countrySearchHint,
+                isEnglish = isEn,
                 onDismiss = { showCountryDialog = false },
                 onSelectCountry = { country ->
                     userManuallyPickedCountry = true
                     selectedCountry = country
-                    syncCurrenciesAndDraftWallets(country.localCurrency, selectedSecondaryCurrency)
+                    syncCurrencies(country.localCurrency, selectedSecondaryCurrency)
                     showCountryDialog = false
                 }
             )
         }
 
-        // Diálogo Selector de Idioma
         if (showLanguageDialog) {
             LanguagePickerDialog(
                 selectedLanguageCode = selectedLanguage,
+                isEnglish = isEn,
                 onDismiss = { showLanguageDialog = false },
                 onSelectLanguage = { lang ->
                     selectedLanguage = lang.code
@@ -1331,71 +761,37 @@ fun OnboardingScreen(
             )
         }
 
-        // Diálogo Selector de Moneda Principal
         if (showPrimaryCurrencyDialog) {
             CurrencyPickerDialog(
                 title = "💵 ${strings.primaryCurrencyLabel}",
                 selectedCurrencyCode = selectedPrimaryCurrency,
                 allowNone = false,
                 noneLabel = strings.hideSecondaryOption,
+                isEnglish = isEn,
                 onDismiss = { showPrimaryCurrencyDialog = false },
                 onSelectCurrency = { code ->
-                    syncCurrenciesAndDraftWallets(code, selectedSecondaryCurrency)
+                    syncCurrencies(code, selectedSecondaryCurrency)
                     showPrimaryCurrencyDialog = false
                 }
             )
         }
 
-        // Diálogo Selector de Moneda Secundaria (Incluye opción Quitar/Ocultar)
         if (showSecondaryCurrencyDialog) {
             CurrencyPickerDialog(
                 title = "⇄ ${strings.secondaryCurrencyLabel}",
                 selectedCurrencyCode = selectedSecondaryCurrency,
                 allowNone = true,
                 noneLabel = strings.hideSecondaryOption,
+                isEnglish = isEn,
                 onDismiss = { showSecondaryCurrencyDialog = false },
                 onSelectCurrency = { code ->
-                    syncCurrenciesAndDraftWallets(selectedPrimaryCurrency, code)
+                    syncCurrencies(selectedPrimaryCurrency, code)
                     showSecondaryCurrencyDialog = false
-                }
-            )
-        }
-
-        // Diálogo de Moneda para Ingreso Mensual
-        if (showIncomeCurrencyDialog) {
-            CurrencyPickerDialog(
-                title = "💵 Moneda del Ingreso Mensual",
-                selectedCurrencyCode = monthlyIncomeCurrency,
-                allowNone = false,
-                noneLabel = "",
-                onDismiss = { showIncomeCurrencyDialog = false },
-                onSelectCurrency = { code ->
-                    monthlyIncomeCurrency = code
-                    showIncomeCurrencyDialog = false
-                }
-            )
-        }
-
-        // Diálogo de Moneda para una Billetera específica
-        editingWalletCurrencyIdx?.let { wIdx ->
-            val currentCurr = draftWallets.getOrNull(wIdx)?.currency ?: selectedPrimaryCurrency
-            CurrencyPickerDialog(
-                title = "👛 Moneda de Billetera",
-                selectedCurrencyCode = currentCurr,
-                allowNone = false,
-                noneLabel = "",
-                onDismiss = { editingWalletCurrencyIdx = null },
-                onSelectCurrency = { code ->
-                    draftWallets = draftWallets.mapIndexed { i, w ->
-                        if (i == wIdx) w.copy(currency = code, isLocal = code.equals(selectedPrimaryCurrency, ignoreCase = true)) else w
-                    }
-                    editingWalletCurrencyIdx = null
                 }
             )
         }
     }
 }
-
 
 @Composable
 fun NotebookDropdownField(
@@ -1408,7 +804,7 @@ fun NotebookDropdownField(
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = label,
-            fontSize = 10.5.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Black,
             color = paper.ink
         )
@@ -1416,6 +812,7 @@ fun NotebookDropdownField(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(paper.sheetCream)
                 .border(1.6.dp, paper.border, RoundedCornerShape(12.dp))
@@ -1460,6 +857,7 @@ fun NotebookDropdownField(
 fun GooglePlayCountryPickerDialog(
     selectedCountryCode: String,
     searchHint: String = "Buscar país o moneda...",
+    isEnglish: Boolean = false,
     onDismiss: () -> Unit,
     onSelectCountry: (CountryInfo) -> Unit
 ) {
@@ -1496,13 +894,14 @@ fun GooglePlayCountryPickerDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "🌍 Países de Google Play (${CountryCurrencyConfig.SUPPORTED_COUNTRIES.size})",
+                        text = if (isEnglish) "🌍 Google Play Countries (${CountryCurrencyConfig.SUPPORTED_COUNTRIES.size})"
+                        else "🌍 Países de Google Play (${CountryCurrencyConfig.SUPPORTED_COUNTRIES.size})",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Black,
                         color = paper.ink
                     )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = paper.ink)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = if (isEnglish) "Close" else "Cerrar", tint = paper.ink)
                     }
                 }
 
@@ -1584,6 +983,7 @@ fun GooglePlayCountryPickerDialog(
 @Composable
 fun LanguagePickerDialog(
     selectedLanguageCode: String,
+    isEnglish: Boolean = false,
     onDismiss: () -> Unit,
     onSelectLanguage: (LanguageOption) -> Unit
 ) {
@@ -1608,13 +1008,13 @@ fun LanguagePickerDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "🗣️ Selecciona el Idioma",
+                        text = if (isEnglish) "🗣️ Select Language" else "🗣️ Selecciona el Idioma",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
                         color = paper.ink
                     )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = paper.ink)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = if (isEnglish) "Close" else "Cerrar", tint = paper.ink)
                     }
                 }
 
@@ -1631,7 +1031,7 @@ fun LanguagePickerDialog(
                                 shape = RoundedCornerShape(12.dp)
                             )
                             .clickable { onSelectLanguage(lang) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1659,6 +1059,7 @@ fun CurrencyPickerDialog(
     selectedCurrencyCode: String,
     allowNone: Boolean,
     noneLabel: String,
+    isEnglish: Boolean = false,
     onDismiss: () -> Unit,
     onSelectCurrency: (String) -> Unit
 ) {
@@ -1693,8 +1094,8 @@ fun CurrencyPickerDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(title, fontSize = 14.sp, fontWeight = FontWeight.Black, color = paper.ink)
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = paper.ink)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = if (isEnglish) "Close" else "Cerrar", tint = paper.ink)
                     }
                 }
 
@@ -1704,7 +1105,13 @@ fun CurrencyPickerDialog(
                     value = query,
                     onValueChange = { query = it },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = FamiCoral) },
-                    placeholder = { Text("Buscar moneda (USD, EUR, VES...)", fontSize = 12.sp, color = paper.inkMuted) },
+                    placeholder = {
+                        Text(
+                            if (isEnglish) "Search currency (USD, EUR, USDT, VES...)" else "Buscar moneda (USD, EUR, USDT, VES...)",
+                            fontSize = 12.sp,
+                            color = paper.inkMuted
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),

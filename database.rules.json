@@ -1,11 +1,15 @@
 {
   "rules": {
     "secure_config": {
-      ".read": "auth != null",
+      ".read": false,
       ".write": false
     },
     "config": {
       ".read": "auth != null",
+      ".write": false
+    },
+    "usage_quotas": {
+      ".read": false,
       ".write": false
     },
     "analytics_monthly": {
@@ -32,7 +36,7 @@
         "members": {
           "$uid": {
             ".read": "auth != null && (auth.uid === $uid || root.child('families/'+$familyId+'/members/'+auth.uid).val() === true)",
-            ".write": "auth != null && auth.uid === $uid"
+            ".write": "auth != null && auth.uid === $uid && ((!root.child('families/'+$familyId+'/members').exists() && newData.val() === true) || (data.val() === true && newData.val() === null))"
           }
         }
       }

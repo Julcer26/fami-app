@@ -1,7 +1,6 @@
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
-  alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.roborazzi)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
@@ -15,24 +14,41 @@ android {
     applicationId = "app.somosfami"
     minSdk = 24
     targetSdk = 35
-    versionCode = 29
-    versionName = "3.13.0"
+    versionCode = 30
+    versionName = "4.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  flavorDimensions += "distribution"
+  productFlavors {
+    create("directApk") {
+      dimension = "distribution"
+      buildConfigField("boolean", "ENABLE_OTA_UPDATES", "true")
+    }
+    create("playStore") {
+      dimension = "distribution"
+      buildConfigField("boolean", "ENABLE_OTA_UPDATES", "false")
+    }
+  }
+
   signingConfigs {
+    val keystoreFile = System.getenv("FAMI_KEYSTORE_PATH") ?: "fami-release-key.jks"
+    val storePass = System.getenv("STORE_PASSWORD") ?: "fami2026"
+    val keyAliasVal = System.getenv("KEY_ALIAS") ?: "fami"
+    val keyPass = System.getenv("KEY_PASSWORD") ?: "fami2026"
+
     getByName("debug") {
-      storeFile = file("fami-release-key.jks")
-      storePassword = System.getenv("STORE_PASSWORD") ?: "fami2026"
-      keyAlias = "fami"
-      keyPassword = System.getenv("KEY_PASSWORD") ?: "fami2026"
+      storeFile = file(keystoreFile)
+      storePassword = storePass
+      keyAlias = keyAliasVal
+      keyPassword = keyPass
     }
     create("release") {
-      storeFile = file("fami-release-key.jks")
-      storePassword = System.getenv("STORE_PASSWORD") ?: "fami2026"
-      keyAlias = "fami"
-      keyPassword = System.getenv("KEY_PASSWORD") ?: "fami2026"
+      storeFile = file(keystoreFile)
+      storePassword = storePass
+      keyAlias = keyAliasVal
+      keyPassword = keyPass
     }
   }
 
@@ -64,25 +80,17 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
 }
 
-// Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
 dependencies {
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
+  implementation("androidx.appcompat:appcompat:1.7.0")
+  implementation("androidx.fragment:fragment-ktx:1.8.5")
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
-  // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  // implementation(libs.androidx.camera.camera2)
-  // implementation(libs.androidx.camera.core)
-  // implementation(libs.androidx.camera.lifecycle)
-  // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -92,28 +100,20 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.datastore.preferences)
   implementation("androidx.biometric:biometric:1.1.0")
+  implementation("androidx.credentials:credentials:1.5.0")
+  implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
+  implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
-  implementation(libs.androidx.navigation.compose)
-  // implementation(libs.androidx.room.ktx)
-  // implementation(libs.androidx.room.runtime)
-  // implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
-  // implementation(libs.firebase.ai)
   implementation("com.google.firebase:firebase-database")
   implementation("com.google.firebase:firebase-auth")
   implementation("com.google.firebase:firebase-storage")
   implementation("com.google.firebase:firebase-messaging")
   implementation("androidx.work:work-runtime-ktx:2.10.0")
-  implementation("com.google.android.gms:play-services-auth:21.3.0")
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -130,6 +130,4 @@ dependencies {
   androidTestImplementation(libs.androidx.runner)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
-  // "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
 }

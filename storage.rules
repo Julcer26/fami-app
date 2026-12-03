@@ -2,8 +2,13 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     match /families/{familyId}/receipts/{fileName} {
-      allow read: if request.auth != null;
+      allow read: if request.auth != null
+        && (request.auth.token.familyId == familyId
+            || resource.metadata.uploaderUid == request.auth.uid
+            || resource.metadata.uploaderUid == null);
       allow write: if request.auth != null
+        && (fileName.matches('^' + request.auth.uid + '_.*')
+            || request.auth.token.familyId == familyId)
         && (request.resource == null
             || (request.resource.size < 10 * 1024 * 1024
                 && request.resource.contentType.matches('image/.*')));

@@ -1,15 +1,15 @@
 # 🤖 Fami — Finanzas, Hogar y Libreta con IA (`app.somosfami`)
 
 > **Sitio Web Oficial:** [somosfami.app](https://somosfami.app)  
-> **Última Versión Estable:** `v3.13.0` (Build `29`) — [Descargar APK Oficial](https://github.com/Julcer26/fami-app/releases/download/v3.13.0/Fami_v3.13.0.apk)  
+> **Última Versión Estable:** `v4.0.0` (Build `30`) — [Descargar APK Oficial](https://github.com/Julcer26/fami-app/releases/download/v4.0.0/Fami_v4.0.0.apk)  
 > **Redes Oficiales:** Instagram [@hola.fami](https://www.instagram.com/hola.fami) · TikTok [@hola.fami](https://www.tiktok.com/@hola.fami)  
 > **Soporte y Privacidad:** `hola@somosfami.app` · [Política de Privacidad](https://somosfami.app/privacy.html) · [Eliminar Cuenta](https://somosfami.app/delete-account.html)
 
-**Fami** es una aplicación Android de finanzas familiares y personales con estética de cuaderno en papel y notitas adhesivas (*Tactile Notebook UI*), potenciada por **Google Gemini IA**, billeteras multi-moneda con tasas oficiales en tiempo real y un **widget de escritorio en 1 toque**.
+**Fami** es una aplicación Android de finanzas familiares y personales con estética de cuaderno en papel y notitas adhesivas (*Tactile Notebook UI*), potenciada por **Google Gemini IA**, billeteras multi-moneda con soporte **offline** + **USDT** + tasas oficiales en tiempo real, y un **widget de escritorio en 1 toque**.
 
 ---
 
-## ✨ Características Principales (`v3.13.0`)
+## ✨ Características Principales (`v4.0.0`)
 
 1. **⚡ Widget de Escritorio en 1 Toque (`WidgetQuickActivity`)**:
    - Selector de billeteras con **26+ logos oficiales de bancos** (Banesco, Mercantil, BDV, Provincial, BNC, Bancamiga, Zelle, Binance, Zinli, Wally, Bancolombia, Nequi, Nu y más).

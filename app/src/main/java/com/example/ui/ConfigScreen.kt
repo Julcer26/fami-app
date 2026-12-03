@@ -256,7 +256,10 @@ fun ConfigMainContent(
         )
     }
     var otaInstallGranted by remember {
-        mutableStateOf(OtaUpdateManager.canInstallPackages(configContext))
+        mutableStateOf(
+            if (com.example.BuildConfig.ENABLE_OTA_UPDATES) OtaUpdateManager.canInstallPackages(configContext)
+            else true
+        )
     }
 
     val cameraPermLauncher = rememberLauncherForActivityResult(
@@ -495,12 +498,38 @@ fun ConfigMainContent(
                             }
                         }
 
+                        val isEnCfg = currentAppLanguage.trim().lowercase().startsWith("en")
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            val isDirect = unlockMethod == "none" || unlockMethod == "unset"
                             val isBiometric = unlockMethod == "biometric"
-                            val isPin = unlockMethod == "pin" || unlockMethod == "unset"
+                            val isPin = unlockMethod == "pin"
+
+                            Surface(
+                                onClick = { viewModel.updateUnlockPreference("none") },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isDirect) paper.stickyYellow else paper.sheetCream,
+                                border = BorderStroke(
+                                    if (isDirect) 2.dp else 1.2.dp,
+                                    if (isDirect) FamiCoral else paper.border.copy(alpha = 0.4f)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = if (isEnCfg) "⚡ Direct" else "⚡ Directo",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = paper.ink
+                                    )
+                                }
+                            }
 
                             Surface(
                                 onClick = {
@@ -509,7 +538,8 @@ fun ConfigMainContent(
                                     } else {
                                         Toast.makeText(
                                             configContext,
-                                            "No hay huella o biometría configurada en este dispositivo",
+                                            if (isEnCfg) "No biometric hardware configured on this device"
+                                            else "No hay huella o biometría configurada en este dispositivo",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -523,7 +553,7 @@ fun ConfigMainContent(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
@@ -531,12 +561,12 @@ fun ConfigMainContent(
                                         Icons.Default.Fingerprint,
                                         contentDescription = null,
                                         tint = if (isBiometric) FamiEmerald else paper.inkMuted,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "Huella",
-                                        fontSize = 12.sp,
+                                        text = if (isEnCfg) "Biometric" else "Huella",
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = paper.ink
                                     )
@@ -554,7 +584,7 @@ fun ConfigMainContent(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
@@ -562,12 +592,12 @@ fun ConfigMainContent(
                                         Icons.Default.Pin,
                                         contentDescription = null,
                                         tint = if (isPin) FamiCoral else paper.inkMuted,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "PIN (5 díg.)",
-                                        fontSize = 12.sp,
+                                        text = "PIN",
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = paper.ink
                                     )
@@ -901,23 +931,26 @@ fun ConfigMainContent(
                             actionLabel = if (biometricSupported) "Activo" else "Ajustes",
                             onAction = { if (!biometricSupported) openAppSystemSettings(configContext) }
                         )
-                        PermissionStatusRow(
-                            title = "📦 Instalación OTA directa",
-                            subtitle = "Permite instalar APKs firmados verificados por SHA-256",
-                            granted = otaInstallGranted,
-                            actionLabel = if (otaInstallGranted) "Activo" else "Activar",
-                            onAction = {
-                                otaInstallGranted = OtaUpdateManager.canInstallPackages(configContext)
-                                if (!otaInstallGranted) {
-                                    OtaUpdateManager.openInstallPermissionSettings(configContext)
+                        if (com.example.BuildConfig.ENABLE_OTA_UPDATES) {
+                            PermissionStatusRow(
+                                title = "📦 Instalación OTA directa",
+                                subtitle = "Permite instalar APKs firmados verificados por SHA-256",
+                                granted = otaInstallGranted,
+                                actionLabel = if (otaInstallGranted) "Activo" else "Activar",
+                                onAction = {
+                                    otaInstallGranted = OtaUpdateManager.canInstallPackages(configContext)
+                                    if (!otaInstallGranted) {
+                                        OtaUpdateManager.openInstallPermissionSettings(configContext)
+                                    }
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
 
-            // --- VERSIÓN Y ACTUALIZACIÓN OTA ---
+            // --- VERSIÓN Y ACTUALIZACIÓN OTA (SOLO BUILD directApk) ---
+            if (com.example.BuildConfig.ENABLE_OTA_UPDATES) {
             item {
                 val installedVerName = remember(configContext) { OtaUpdateManager.getInstalledVersionName(configContext) }
                 val installedVerCode = remember(configContext) { OtaUpdateManager.getInstalledVersionCode(configContext) }
@@ -1007,6 +1040,7 @@ fun ConfigMainContent(
                         }
                     }
                 }
+            }
             }
 
             // --- FAMILY CODE, SESSION & LEGAL ---
@@ -1703,49 +1737,7 @@ fun ConfigMainContent(
     }
 
     val dialogContext = LocalContext.current
-    val googleReauthLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val task = com.google.android.gms.auth.api.signin.GoogleSignIn.getSignedInAccountFromIntent(result.data)
-        try {
-            val account = task.getResult(com.google.android.gms.common.api.ApiException::class.java)
-            val idToken = account.idToken
-            if (!idToken.isNullOrBlank()) {
-                isDeletingAccount = true
-                deleteAccountError = null
-                viewModel.deleteUserAccount(
-                    googleIdToken = idToken,
-                    onSuccess = {
-                        isDeletingAccount = false
-                        showDeleteAccountDialog = false
-                        deleteRequiresPassword = false
-                        deletePasswordInput = ""
-                        Toast.makeText(
-                            dialogContext,
-                            "Cuenta y datos eliminados definitivamente. Cerrando Fami...",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        (dialogContext as? android.app.Activity)?.finishAffinity()
-                    },
-                    onRequiresPassword = { email ->
-                        isDeletingAccount = false
-                        deleteRequiresPassword = true
-                        deleteAccountError = "Ingresa la contraseña de $email para confirmar la eliminación."
-                    },
-                    onError = { err ->
-                        isDeletingAccount = false
-                        deleteAccountError = err
-                    }
-                )
-            } else {
-                isDeletingAccount = false
-                deleteAccountError = "No se pudo confirmar tu cuenta de Google. Cierra sesión, vuelve a iniciar con Google e inténtalo de nuevo."
-            }
-        } catch (_: Exception) {
-            isDeletingAccount = false
-            deleteAccountError = "Re-autenticación con Google cancelada o fallida."
-        }
-    }
+    val isEnDel = currentAppLanguage.trim().lowercase().startsWith("en")
 
     if (showDeleteAccountDialog) {
         AlertDialog(
@@ -1812,20 +1804,44 @@ fun ConfigMainContent(
                                 deleteAccountError = "Por seguridad legal, ingresa la contraseña de $email para eliminarla definitivamente."
                             },
                             onRequiresGoogleReauth = { email ->
-                                val webClientResId = dialogContext.resources.getIdentifier("default_web_client_id", "string", dialogContext.packageName)
-                                val webClientId = if (webClientResId != 0) dialogContext.getString(webClientResId) else ""
-                                if (webClientId.isNotBlank() && !webClientId.contains("placeholder", ignoreCase = true)) {
-                                    val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
-                                        com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
-                                    )
-                                        .requestIdToken(webClientId)
-                                        .requestEmail()
-                                        .build()
-                                    val client = com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(dialogContext, gso)
-                                    googleReauthLauncher.launch(client.signInIntent)
-                                } else {
-                                    isDeletingAccount = false
-                                    deleteAccountError = "Por seguridad de Google ($email), cierra sesión y vuelve a iniciar sesión antes de eliminar la cuenta."
+                                configScope.launch {
+                                    when (val res = com.example.auth.GoogleCredentialHelper.requestGoogleIdToken(dialogContext, isEnglish = isEnDel)) {
+                                        is com.example.auth.GoogleSignInOutcome.Success -> {
+                                            viewModel.deleteUserAccount(
+                                                googleIdToken = res.idToken,
+                                                onSuccess = {
+                                                    isDeletingAccount = false
+                                                    showDeleteAccountDialog = false
+                                                    deleteRequiresPassword = false
+                                                    deletePasswordInput = ""
+                                                    Toast.makeText(
+                                                        dialogContext,
+                                                        if (isEnDel) "Account deleted permanently." else "Cuenta y datos eliminados definitivamente.",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                    (dialogContext as? android.app.Activity)?.finishAffinity()
+                                                },
+                                                onRequiresPassword = { reqEmail ->
+                                                    isDeletingAccount = false
+                                                    deleteRequiresPassword = true
+                                                    deleteAccountError = if (isEnDel) "Enter password for $reqEmail to confirm deletion."
+                                                    else "Ingresa la contraseña de $reqEmail para confirmar."
+                                                },
+                                                onError = { err ->
+                                                    isDeletingAccount = false
+                                                    deleteAccountError = err
+                                                }
+                                            )
+                                        }
+                                        is com.example.auth.GoogleSignInOutcome.Cancelled -> {
+                                            isDeletingAccount = false
+                                        }
+                                        is com.example.auth.GoogleSignInOutcome.Error -> {
+                                            isDeletingAccount = false
+                                            deleteAccountError = if (isEnDel) "Please sign out and sign in again with Google ($email) to confirm."
+                                            else "Por seguridad ($email), cierra sesión y vuelve a entrar con Google antes de eliminar."
+                                        }
+                                    }
                                 }
                             },
                             onError = { err: String ->
@@ -1998,7 +2014,8 @@ fun ConfigMainContent(
         )
     }
 
-    manualOtaUpdate?.let { info ->
+    if (com.example.BuildConfig.ENABLE_OTA_UPDATES) {
+        manualOtaUpdate?.let { info ->
         AlertDialog(
             onDismissRequest = { manualOtaUpdate = null },
             containerColor = paper.sheet,
@@ -2054,6 +2071,7 @@ fun ConfigMainContent(
                 }
             }
         )
+        }
     }
 }
 
